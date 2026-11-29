@@ -108,7 +108,7 @@ window.Calibration = {
                 if (!data || data.length < 5) return;
                 const type = data[0];
                 const len = data[1] | (data[2] << 8);
-                if (type === 0x20 /* PKT_VREF_DATA */) {
+                if (type === PKT_VREF_DATA) {
                     const payload = data.slice(3, 3 + len);
                     let vref_raw = 0;
                     if (len === 2) {
@@ -129,7 +129,7 @@ window.Calibration = {
                         window.dispatchEvent(new CustomEvent('calibration-vdda-updated', { detail: this.vDda }));
                     }
                 }
-                if (type === 0x50 /* PKT_COMP_RESULT */) {
+                if (type === PKT_COMP_RESULT) {
                     if (window.Calibration._isCompCalibrating) {
                         window.Calibration._isCompCalibrating = false;
                         const payload = data.slice(3, 3 + len);
@@ -256,7 +256,7 @@ window.Calibration = {
         buf[20] = esrZeroX100 & 0xFF;
         buf[21] = (esrZeroX100 >> 8) & 0xFF;
 
-        microTester.sendCommand(0x52 /* CMD_COMP_SET_CAL */, buf);
+        microTester.sendCommand(CMD_COMP_SET_CAL, buf);
         console.log("Sent CMD_COMP_SET_CAL to STM32:", { vddaMv, rl, rh, esrZeroX100 });
     },
 
@@ -312,14 +312,22 @@ window.Calibration = {
         }
     },
 
-    calculateVolts: function(biasEnabled, channel, rawAdc, resolution, divider, freqComp = 0, zeroOverride = null) {
+    calculateVolts: function(biasEnabled, channel, rawAdc, resolution, divider, freqComp = 0, zeroOverride = null, rangeDivider = null) {
         const adcMax = (resolution === 12) ? 4095 : 255;
         let pinVolts = (rawAdc / adcMax) * this.vDda;
         
         let vz = 0;
         let actualDivider = (divider !== undefined && divider !== null) ? divider : (biasEnabled ? 21.0 : 11.0);
 
-        if (divider === 1.0) {
+        if (rangeDivider !== null && isFinite(rangeDivider) && rangeDivider > 0) {
+             // Explicit range ratio (e.g. ±300 V, 1M/10k = 101x). The shared
+             // dividerOff/dividerOn calibration arrays describe the ±30 V
+             // hardware and must not override this range.
+             actualDivider = rangeDivider;
+             vz = (channel >= 0 && channel <= 4)
+                 ? (biasEnabled ? this.biasOffsets[channel] : this.zeroOffsets[channel])
+                 : (biasEnabled ? (this.vDda / actualDivider) : 0.0);
+        } else if (divider === 1.0) {
              actualDivider = 1.0;
              vz = 0.0;
         } else if (channel >= 0 && channel <= 4) {
@@ -353,15 +361,15 @@ window.Calibration = {
         const wasVoltRunning = (typeof voltConfig !== 'undefined' && voltConfig.running);
         const wasOscRunning = (typeof oscState !== 'undefined' && oscState.running);
         
-        if (wasVoltRunning) microTester.sendCommand(0x11); // CMD_VOLT_STOP
-        if (wasOscRunning) microTester.sendCommand(0x13); // CMD_OSC_STOP
+        if (wasVoltRunning) microTester.sendCommand(CMD_VOLT_STOP);
+        if (wasOscRunning) microTester.sendCommand(CMD_OSC_STOP);
         
         buttonElement.disabled = true;
         buttonElement.innerText = "Calibrating...";
         
         // Oversample 6 = 64x averaging
         const biasMode = biasEnabled ? 1 : 0;
-        microTester.sendCommand(0x10, new Uint8Array([channel, 6, biasMode])); // CMD_VOLT_START
+        microTester.sendCommand(CMD_VOLT_START, new Uint8Array([channel, 6, biasMode]));
         
         // We will collect exactly 16384 samples for massive oversampling (takes ~1.6s at 10kHz)
         let sum = 0;
@@ -376,7 +384,7 @@ window.Calibration = {
             if (calibListener) microTester.removeDataListener(calibListener);
             if (timeoutId) clearTimeout(timeoutId);
             
-            microTester.sendCommand(0x11); // CMD_VOLT_STOP
+            microTester.sendCommand(CMD_VOLT_STOP);
             
             if (count > 0) {
                 const avgRaw = sum / count;
@@ -414,7 +422,7 @@ window.Calibration = {
         timeoutId = setTimeout(finishCalibration, 10000);
         
         calibListener = (data) => {
-            if (data[0] === 0x10) { // PKT_VOLTMETER_DATA
+            if (data[0] === PKT_VOLTMETER_DATA) {
                 const len = data[1] | (data[2] << 8);
                 const payload = data.slice(3, 3 + len);
                 for (let i = 0; i < len; i += 2) {
@@ -452,7 +460,7 @@ window.Calibration = {
             const cleanup = () => {
                 if (calibListener) microTester.removeDataListener(calibListener);
                 if (timeoutId) clearTimeout(timeoutId);
-                microTester.sendCommand(0x11); // CMD_VOLT_STOP
+                microTester.sendCommand(CMD_VOLT_STOP);
             };
 
             timeoutId = setTimeout(() => {
@@ -462,7 +470,7 @@ window.Calibration = {
             }, 12000);
 
             calibListener = (data) => {
-                if (data[0] === 0x10) { // PKT_VOLTMETER_DATA
+                if (data[0] === PKT_VOLTMETER_DATA) {
                     const len = data[1] | (data[2] << 8);
                     const payload = data.slice(3, 3 + len);
                     for (let i = 0; i < len; i += 2) {
@@ -486,7 +494,7 @@ window.Calibration = {
 
             microTester.addDataListener(calibListener);
             const biasMode = biasEnabled ? 1 : 0;
-            microTester.sendCommand(0x10, new Uint8Array([channel, 6, biasMode])); // 6 = 64x oversample
+            microTester.sendCommand(CMD_VOLT_START, new Uint8Array([channel, 6, biasMode])); // 6 = 64x oversample
         });
     },
 
@@ -498,8 +506,8 @@ window.Calibration = {
 
         const wasVoltRunning = (typeof voltConfig !== 'undefined' && voltConfig.running);
         const wasOscRunning = (typeof oscState !== 'undefined' && oscState.running);
-        if (wasVoltRunning) microTester.sendCommand(0x11);
-        if (wasOscRunning) microTester.sendCommand(0x13);
+        if (wasVoltRunning) microTester.sendCommand(CMD_VOLT_STOP);
+        if (wasOscRunning) microTester.sendCommand(CMD_OSC_STOP);
 
         this._calibrationBusy = true;
 
@@ -540,7 +548,7 @@ window.Calibration = {
             currentStep = 1;
             if (stepDesc) {
                 stepDesc.style.display = 'block';
-                stepDesc.innerHTML = `Step 1 of 3: Please short probe <strong style="color: #38bdf8;">${chName}</strong> firmly to Ground (GND).`;
+                stepDesc.innerHTML = `Step 1 of 2: Please short probe <strong style="color: #38bdf8;">${chName}</strong> firmly to Ground (GND).`;
             }
             if (oversampleRow) oversampleRow.style.display = 'flex';
             if (progContainer) progContainer.style.display = 'none';
@@ -580,7 +588,7 @@ window.Calibration = {
         this.requestVrefPromise().then((freshVdda) => {
             if (progContainer) progContainer.style.display = 'none';
             if (stepDesc) {
-                stepDesc.innerHTML = `<div style="color: #4ade80; margin-bottom: 8px; font-weight: 600;">✓ Current V<sub>DDA</sub> measured: <strong>${freshVdda.toFixed(3)} V</strong></div>Step 1 of 3: Please short probe <strong style="color: #38bdf8;">${chName}</strong> firmly to Ground (GND).`;
+                stepDesc.innerHTML = `<div style="color: #4ade80; margin-bottom: 8px; font-weight: 600;">✓ Current V<sub>DDA</sub> measured: <strong>${freshVdda.toFixed(3)} V</strong></div>Step 1 of 2: Please short probe <strong style="color: #38bdf8;">${chName}</strong> firmly to Ground (GND).`;
             }
             if (btnNext) btnNext.disabled = false;
         }).catch(() => {
@@ -618,7 +626,7 @@ window.Calibration = {
                     currentStep = 2;
                     if (progContainer) progContainer.style.display = 'none';
                     if (stepDesc) {
-                        stepDesc.innerHTML = `Step 2 of 3: Please disconnect probe <strong style="color: #38bdf8;">${chName}</strong> (leave it floating / open circuit).`;
+                        stepDesc.innerHTML = `Step 2 of 2: Please disconnect probe <strong style="color: #38bdf8;">${chName}</strong> (leave it floating / open circuit). This also calibrates the oscilloscope zero for all modes (BIAS ON and OFF).`;
                     }
                     btnNext.disabled = false;
                     btnCancel.disabled = false;
@@ -681,73 +689,44 @@ window.Calibration = {
                         `<div>• Calibrated Divider ON:  <strong>${divOn.toFixed(2)}x</strong> (Nominal 21.0x)</div>` +
                         `<div>• Gain Factor: <strong>${gainCorr.toFixed(4)}</strong></div>`;
 
-                    // Step 3: oscilloscope zero calibration (only for the ±30V range)
+                    // Same open probe: finish with the oscilloscope rate-zero
+                    // (the probe is already floating - no second disconnect needed).
                     const voltRangeSel = document.getElementById('cfgOscVoltRange');
                     const is30V = !voltRangeSel || voltRangeSel.value === '±30';
                     const runRateZero = window.OscilloscopeCalibration && window.OscilloscopeCalibration.runRateZeroCalibration;
 
-                    if (!is30V) {
-                        zeroNote = `<div style="color:#f59e0b">• Oscilloscope zero: skipped (Voltage Range is not ±30V)</div>`;
-                        await this._finishCalibWizard(chName, probeSummary, zeroNote);
-                        currentStep = 4;
-                        return;
+                    if (!is30V || !runRateZero) {
+                        zeroNote = `<div style="color:#f59e0b">• Oscilloscope zero: skipped (needs ±30V range and the oscilloscope module)</div>`;
+                    } else {
+                        const run = runRateZero;
+                        const parsePct = (msg) => {
+                            const m = msg.match(/\((\d+)\/(\d+)\)/);
+                            return m ? (+m[1]) / (+m[2]) : null;
+                        };
+
+                        if (statusText) statusText.innerText = "2/2 (BIAS ON): oscilloscope zero...";
+                        await run(channel, (msg) => {
+                            if (statusText) statusText.innerText = "2/2 (BIAS ON): " + msg;
+                            const p = parsePct(msg);
+                            if (p !== null && progressBar) progressBar.style.width = (p * 50) + '%';
+                        }, { bias: true, skipBusyCheck: true });
+
+                        if (statusText) statusText.innerText = "2/2 (BIAS OFF): oscilloscope zero...";
+                        await run(channel, (msg) => {
+                            if (statusText) statusText.innerText = "2/2 (BIAS OFF): " + msg;
+                            const p = parsePct(msg);
+                            if (p !== null && progressBar) progressBar.style.width = (50 + p * 50) + '%';
+                        }, { bias: false, skipBusyCheck: true });
+
+                        zeroNote = `<div>• Oscilloscope zero: calibrated for all modes (BIAS ON &amp; OFF)</div>`;
                     }
-                    if (!runRateZero) {
-                        zeroNote = `<div style="color:#f59e0b">• Oscilloscope zero: skipped (module not loaded)</div>`;
-                        await this._finishCalibWizard(chName, probeSummary, zeroNote);
-                        currentStep = 4;
-                        return;
-                    }
-
-                    currentStep = 3;
-                    if (progContainer) progContainer.style.display = 'none';
-                    if (stepDesc) {
-                        stepDesc.style.display = 'block';
-                        stepDesc.innerHTML = `Step 3 of 3: Please <strong style="color:#f59e0b;">DISCONNECT</strong> probe <strong style="color: #38bdf8;">${chName}</strong> (leave it floating — do <strong style="color:#ef4444;">NOT</strong> short it to Ground).<br><span style="color:#94a3b8; font-size:12px;">This calibrates the oscilloscope zero for ALL modes — 12/8-bit, every sample rate, BIAS ON and OFF.</span>`;
-                    }
-                    btnNext.disabled = false;
-                    btnCancel.disabled = false;
-                } catch (e) {
-                    alert("Calibration failed: " + e.message);
-                    closeModalWizard();
-                }
-            } else if (currentStep === 3) {
-                btnNext.disabled = true;
-                btnCancel.disabled = true;
-                if (progContainer) progContainer.style.display = 'block';
-
-                try {
-                    const run = window.OscilloscopeCalibration.runRateZeroCalibration;
-                    const parsePct = (msg) => {
-                        const m = msg.match(/\((\d+)\/(\d+)\)/);
-                        return m ? (+m[1]) / (+m[2]) : null;
-                    };
-
-                    if (statusText) statusText.innerText = "3/3 (BIAS ON): starting...";
-                    await run(channel, (msg) => {
-                        if (statusText) statusText.innerText = "3/3 (BIAS ON): " + msg;
-                        const p = parsePct(msg);
-                        if (p !== null && progressBar) progressBar.style.width = (p * 50) + '%';
-                    }, { bias: true, skipBusyCheck: true });
-
-                    if (statusText) statusText.innerText = "3/3 (BIAS OFF): starting...";
-                    await run(channel, (msg) => {
-                        if (statusText) statusText.innerText = "3/3 (BIAS OFF): " + msg;
-                        const p = parsePct(msg);
-                        if (p !== null && progressBar) progressBar.style.width = (50 + p * 50) + '%';
-                    }, { bias: false, skipBusyCheck: true });
 
                     if (progressBar) progressBar.style.width = '100%';
-                    zeroNote = `<div>• Oscilloscope zero: calibrated for all modes (BIAS ON &amp; OFF)</div>`;
-
                     await this._finishCalibWizard(chName, probeSummary, zeroNote);
-                    currentStep = 4;
                 } catch (e) {
                     alert("Calibration failed: " + e.message);
                     closeModalWizard();
                 }
-            } else if (currentStep === 4) {
-                closeModalWizard();
             }
         };
     },
@@ -819,7 +798,7 @@ window.Calibration = {
 
         const closeModal = () => {
             if (this._isCompCalibrating) {
-                microTester.sendCommand(0x51 /* CMD_COMP_STOP */, new Uint8Array(0));
+                microTester.sendCommand(CMD_COMP_STOP, new Uint8Array(0));
             }
             modal.classList.remove('active');
             this._calibrationBusy = false;
@@ -862,7 +841,7 @@ window.Calibration = {
                 btnStart.disabled = true;
                 if (btnCancel) btnCancel.disabled = false;
 
-                microTester.sendCommand(0x50, payload);
+                microTester.sendCommand(CMD_COMP_TEST, payload);
             };
         }
     },

@@ -18,9 +18,10 @@
 //                     modulating envelope at the modulation sample rate
 //                     (like a class-D output stage before the LC filter).
 //
-// Envelope source: internal tone (frequency set by the host) or the real
-// ADC stream (continuous voltmeter-style capture on-device), with gain /
-// DC offset / auto-fit normalize applied on-device.
+// Envelope source: internal tone (frequency set by the host), the real ADC
+// stream (continuous voltmeter-style capture on-device), or a browser-encoded
+// int8 PCM stream received over WebUSB (MOD_SRC_USB). Gain / DC offset /
+// auto-fit normalize are applied on-device for the two external sources.
 //
 // Modulation sample rate is fixed at MOD_FS. The host sends PRECOMPUTED
 // phase increments (2^32 * freq / MOD_FS), so the firmware runs pure
@@ -37,6 +38,7 @@
 // Sources
 #define MOD_SRC_TONE    0
 #define MOD_SRC_ADC     1
+#define MOD_SRC_USB     2   // int8 PCM streamed over WebUSB, encoded in the browser
 
 // Sideband selector (SSB only)
 #define MOD_SB_USB      0
@@ -68,7 +70,9 @@ void modulator_start();
 void modulator_stop();
 bool modulator_is_running();
 bool modulator_source_is_adc();
-bool modulator_mode_is_classd();
+bool modulator_source_is_usb();
+// Host-facing PCM upload (int8 at MOD_FS). Drops samples on overflow.
+void modulator_audio_write(const uint8_t* data, uint16_t len);
 
 // Hooks for the command dispatcher: modes that own the ADC or PWM timers
 // cannot coexist with the modulator running in the same role.

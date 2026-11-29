@@ -14,31 +14,39 @@ const CMD_SIG_STOP    = 0x31;
 const CMD_SIGMA_DELTA_START = 0x32;
 const CMD_SIGMA_DELTA_STOP  = 0x33;
 const CMD_SIGMA_DELTA_DATA  = 0x34;
+const CMD_SIGMA_DELTA_SINE  = 0x36; // [pin][freqHz_b0..3] exact sine on the Σ-Δ DAC lane (PB5)
 const CMD_LOGIC_START = 0x40;
 const CMD_LOGIC_STOP  = 0x41;
 const CMD_COMP_TEST  = 0x50;
 const CMD_COMP_STOP  = 0x51;
+const CMD_COMP_SET_CAL = 0x52; // [vdda_mV(2)][RL0..2(6)][RH0..2(12)][esrZero_x100(2)]
 const CMD_FR_START   = 0x60;
 const CMD_FR_STEP    = 0x61;
 const CMD_FR_STOP    = 0x62;
-const CMD_SDR_START  = 0x70; // [fsKHz_lo][fsKHz_hi][wfFps][pinIdx][adcBits]
+const CMD_SDR_START  = 0x70; // [fsKHz_lo][fsKHz_hi][wfFps][pinIdx][adcBits][mode?]
 const CMD_SDR_STOP   = 0x71;
 const CMD_SDR_TUNE   = 0x72; // [freqListen_b0..3][if0Hz_lo][if0Hz_hi]
+const CMD_SDR_SNAP   = 0x73; // no payload: reply = one PKT_SDR_DDC snapshot (complex mode)
 
 const CMD_MOD_START  = 0x80; // Modulator: live AM/FM/SSB/Class-D
 const CMD_MOD_STOP   = 0x81;
 const CMD_MOD_CONFIG = 0x82; // 32-byte ModConfig (see web/js/modulator.js)
+const CMD_MOD_AUDIO_DATA = 0x83; // int8 PCM @ 32 kHz -> MOD_SRC_USB ring
 
 const PKT_VOLTMETER_DATA     = 0x10;
 const PKT_OSCILLOSCOPE_DATA  = 0x12;
 const PKT_SIGMA_DELTA_READY  = 0x35;
+const PKT_SIGMA_DELTA_FREQ   = 0x36; // [freq_b0..3] really programmed (reply to CMD_SIGMA_DELTA_SINE)
 const PKT_VREF_DATA          = 0x20;
 const PKT_LOGIC_DATA         = 0x40;
 const PKT_COMP_RESULT        = 0x50;
 const PKT_COMP_ESR_TABLE     = 0x51;
+const PKT_COMP_LC_WAVE       = 0x52; // [fsWaveKHz(4)] [f0rawHz(4)] [sig_x1000(4)] [flags(2)] [rdc_x100(4)] [n(2)] [n x sample(2)]
 const PKT_FR_DATA            = 0x60;
 const PKT_SDR_WF             = 0x70; // [seq][meta][512 log-mag bins], meta bit0 = zone parity
 const PKT_SDR_AUDIO          = 0x71; // [seq][meta][int8 samples @ fs/32]
+const PKT_SDR_DDC            = 0x73; // [seq][meta][DDC snapshot]; meta: bit0 parity, bit1 = 16-bit,
+                                     // bit2 = complex I/Q, bits3-4 = CIC R code (R = 32 >> code)
 
 class MicroTesterUSB {
     constructor() {
@@ -56,7 +64,7 @@ class MicroTesterUSB {
         // modes and clear the green "active" indicator dots.
         this._disconnectListeners = [];
 
-        // Legacy single callback support (voltmeter.js sets this)
+        // Legacy single callback support (multimeter.js sets this)
         this.onData = null;
 
         // Listen for device disconnects
@@ -223,7 +231,10 @@ class MicroTesterUSB {
             try {
                 const result = await this.device.transferIn(this.endpointIn, 8192);
                 if (result.status === 'ok' && result.data.byteLength > 0) {
-                    this._dispatchData(new Uint8Array(result.data.buffer));
+                    // Slice by the RECEIVED length: transferIn() pre-allocates
+                    // the full requested buffer, so the raw .buffer view is
+                    // 8192 bytes padded with zeros.
+                    this._dispatchData(new Uint8Array(result.data.buffer, result.data.byteOffset, result.data.byteLength));
                 }
             } catch (error) {
                 if(this.isReading) {

@@ -15,6 +15,7 @@ typedef struct {
     uint16_t trigLevel;
     uint8_t trigMode;
     uint16_t reqSamples;
+    uint16_t oscBuckets;  // Oscilloscope buckets (min/max pairs) per frame, 0 = default 800.
     uint8_t sessionId;
     uint32_t voltRateHz;  // Voltmeter ADC rate in Hz (default 10000). Optional, host may omit.
     uint16_t voltChunk;   // Voltmeter max samples per USB packet (default 64). Optional.
@@ -42,5 +43,15 @@ void adc_sampler_consume(int count);
 // pass a different value per burst to decorrelate the sine-vs-grid phase so
 // repeated averaging actually cancels fractional-period artifacts.
 void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift);
+
+// Split burst capture for engines that must begin sampling within a few
+// microseconds of an event they trigger themselves (LC ring-down: the ADC
+// setup alone used to eat 20-50 us and killed a fast ring before it started).
+// arm() configures ADC/DMA/TIM2 but leaves the sampling timer STOPPED;
+// go() starts the grid (the caller's excitation happens in between);
+// wait() blocks until the DMA transfer completes and powers the ADC down.
+void adc_sampler_capture_arm(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift);
+void adc_sampler_capture_go();
+void adc_sampler_capture_wait();
 
 #endif // ADC_SAMPLER_H

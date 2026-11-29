@@ -42,6 +42,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const modOutPinField   = $('modOutPinField');
     const modBitrateField  = $('modBitrateField');
     const modAdcCard       = $('modAdcCard');
+    const modUsbCard       = $('modUsbCard');
+    const modUsbMicBtn     = $('modUsbMicBtn');
+    const modUsbFileBtn    = $('modUsbFileBtn');
+    const modUsbFile       = $('modUsbFile');
+    const modUsbStopBtn    = $('modUsbStopBtn');
+    const modUsbLoop       = $('modUsbLoop');
+    const modUsbFileName   = $('modUsbFileName');
+    const modUsbStatus     = $('modUsbStatus');
+    const modUsbLevelBar   = $('modUsbLevelBar');
     const modModeHint      = $('modModeHint');
     const lblModCarrierTitle = $('lblModCarrierTitle');
     const lblModDepthTitle   = $('lblModDepthTitle');
@@ -87,6 +96,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const isSsb    = () => modeVal() === 3;
     const isFm     = () => modeVal() === 2;
     const srcIsAdc = () => toI(cfgModSource, 0) === 1;
+    const srcIsUsb = () => toI(cfgModSource, 0) === 2;
 
     const CARRIER_MIN = () => isClassD() ? 500 : 20;
     const CARRIER_MAX = () => isClassD() ? 300000 : 20000;
@@ -102,7 +112,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Envelope amplitude used for math/preview: the internal tone is a fixed
     // 0.7 FS sine on-device; with an external source + AGC the normalized peak
     // is the target percentage.
-    const envAmp = () => (srcIsAdc() && cfgModNorm && cfgModNorm.checked) ? getTarget() : 0.7;
+    const envAmp = () => ((srcIsAdc() || srcIsUsb()) && cfgModNorm && cfgModNorm.checked) ? getTarget() : 0.7;
 
     function quantStep(f) {
         if (isClassD()) return f >= 10000 ? 100 : 10;
@@ -157,7 +167,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         u8(0, m);
         u8(1, toI(cfgModSideband, 0) === 1 ? 1 : 0);
-        u8(2, srcIsAdc() ? 1 : 0);
+        u8(2, srcIsUsb() ? 2 : (srcIsAdc() ? 1 : 0));
         u8(3, clamp(toI(cfgModOutPin, 0), 0, 10));
         u8(4, clamp(toI(cfgModAdcPin, 0), 0, 3));
         u8(5, toI(cfgModHq, 6) === 5 ? 5 : 6);
@@ -292,12 +302,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (cfgModDepth) cfgModDepth.disabled = !depthEnabled;
         if (lblModDepthTitle) lblModDepthTitle.innerText = classD ? 'Swing (%)' : 'Depth (%)';
 
-        // External-source conditioning card only applies to ADC source
+        // External-source conditioning applies to ADC and USB sources
+        const extSrc = srcIsAdc() || srcIsUsb();
         if (modAdcCard) {
-            const adc = srcIsAdc();
-            modAdcCard.style.opacity = adc ? '1' : '0.55';
-            modAdcCard.style.pointerEvents = adc ? 'auto' : 'none';
+            modAdcCard.style.opacity = extSrc ? '1' : '0.55';
+            modAdcCard.style.pointerEvents = extSrc ? 'auto' : 'none';
         }
+        if (modUsbCard) modUsbCard.style.display = srcIsUsb() ? '' : 'none';
 
         lblModSsbLevelVal.innerText = `${getSsbLevel()} %`;
         lblModGainVal.innerText = `${(clamp(toI(cfgModGain, 200), 25, 800) / 100).toFixed(2)} x`;
@@ -305,7 +316,7 @@ document.addEventListener('DOMContentLoaded', () => {
         lblModTargetVal.innerText = `${toI(cfgModNormTarget, 80)} % of full swing`;
 
         modModeHint.innerText =
-            m === 1 ? 'AM: s = (1 + m·env)·sin(2π·Fc·t). Sine carrier generated live on the ΣΔ bitstream (carrier amplitude fixed at 3/8 for headroom).' :
+            m === 1 ? '' :
             fm ? 'FM: phase integrates env(t) with the deviation phase increment — true linear FM.' :
             ssb ? 'SSB: x = m·cosφ − m̂·sinφ (USB) or + (LSB) with a 15-tap Hilbert FIR.' :
             'Class-D: PWM duty = 50 % ± swing·env(t). Unlimited modulation frequency — envelope rate is ~32 kS/s on-device.';
@@ -560,9 +571,176 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 120);
     }
 
+    // --- Browser-side audio encoding for MOD_SRC_USB ---
+    // Microphone or file samples are decoded/resampled to 32 kHz mono and
+    // encoded to int8 here; the firmware only modulates the received PCM.
+    let audioCtx = null;
+    let micStream = null, micSource = null, procNode = null, silentSink = null;
+    let fileSamples = null, filePos = 0;
+    let audioMode = null;              // 'mic' | 'file' | null
+    let audioActive = false;
+    let pcmQueue = [];
+    let pumpTimer = null, sending = false;
+    let packetsSent = 0, lastLevel = 0;
+
+    function ensureAudioCtx() {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) throw new Error('Web Audio is not supported');
+        if (!audioCtx) {
+            try { audioCtx = new AC({ sampleRate: FS }); }
+            catch (e) { audioCtx = new AC(); } // fallback: resampleTo32k handles it
+        }
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        return audioCtx;
+    }
+    const encodeI8 = (x) => clamp(Math.round(x * 127), -128, 127);
+
+    function resampleTo32k(data, srcRate) {
+        if (!data || !data.length) return new Float32Array(0);
+        if (Math.abs(srcRate - FS) < 1) return Float32Array.from(data);
+        const ratio = srcRate / FS;
+        const out = new Float32Array(Math.max(1, Math.floor(data.length / ratio)));
+        for (let i = 0; i < out.length; i++) {
+            const p = i * ratio, i0 = Math.floor(p), f = p - i0;
+            const a = data[i0] || 0, b = data[i0 + 1] || 0;
+            out[i] = a + (b - a) * f;
+        }
+        return out;
+    }
+
+    function setAudioStatus(txt) {
+        if (modUsbStatus) modUsbStatus.innerText = txt;
+    }
+    function updateAudioUi() {
+        if (modUsbLevelBar) modUsbLevelBar.style.width = clamp(Math.round(lastLevel * 100), 0, 100) + '%';
+        if (audioActive) {
+            setAudioStatus(`${audioMode === 'mic' ? 'Microphone' : 'File'} streaming · ${packetsSent} pkts · queue ${pcmQueue.length}`);
+        } else {
+            setAudioStatus(audioMode ? `${audioMode === 'mic' ? 'Microphone' : 'File'} stopped` : 'Idle');
+        }
+    }
+
+    function stopAudio() {
+        audioActive = false;
+        if (pumpTimer !== null) { clearInterval(pumpTimer); pumpTimer = null; }
+        if (procNode) { procNode.onaudioprocess = null; try { procNode.disconnect(); } catch (e) {} procNode = null; }
+        if (silentSink) { try { silentSink.disconnect(); } catch (e) {} silentSink = null; }
+        if (micSource) { try { micSource.disconnect(); } catch (e) {} micSource = null; }
+        if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+        pcmQueue = [];
+        filePos = 0;
+        lastLevel = 0;
+        updateAudioUi();
+    }
+
+    async function flushPcm() {
+        if (sending || !audioActive || !pcmQueue.length) return;
+        if (!microTester || !microTester.device) return;
+        const n = Math.min(252, pcmQueue.length); // <= 255-byte payload / 512-B USB RX
+        const payload = new Uint8Array(n);
+        for (let i = 0; i < n; i++) payload[i] = pcmQueue[i] & 0xFF;
+        pcmQueue.splice(0, n);
+        sending = true;
+        try {
+            await microTester.sendCommand(CMD_MOD_AUDIO_DATA, payload);
+            packetsSent++;
+        } catch (e) {
+            pcmQueue = Array.from(payload).concat(pcmQueue); // do not lose audio
+        } finally {
+            sending = false;
+        }
+    }
+
+    function startPump() {
+        if (pumpTimer !== null) return;
+        let last = performance.now();
+        pumpTimer = setInterval(() => {
+            const now = performance.now();
+            const dt = Math.min(0.1, (now - last) / 1000);
+            last = now;
+            if (!audioActive) return;
+            if (audioMode === 'file' && fileSamples) {
+                const want = Math.round(dt * FS);
+                let peak = 0;
+                for (let i = 0; i < want && filePos < fileSamples.length; i++) {
+                    const v = encodeI8(fileSamples[filePos++]);
+                    pcmQueue.push(v);
+                    peak = Math.max(peak, Math.abs(v));
+                }
+                lastLevel = peak / 128;
+                if (filePos >= fileSamples.length) {
+                    if (modUsbLoop && modUsbLoop.checked) filePos = 0;
+                    else audioActive = false;
+                }
+            }
+            flushPcm();
+            updateAudioUi();
+        }, 8);
+    }
+
+    async function startMic() {
+        try {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                throw new Error('getUserMedia unavailable (use https or localhost)');
+            }
+            stopAudio();
+            const ctx = ensureAudioCtx();
+            const stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+            });
+            micStream = stream;
+            micSource = ctx.createMediaStreamSource(stream);
+            procNode = ctx.createScriptProcessor(1024, 1, 1);
+            procNode.onaudioprocess = (e) => {
+                const ch = e.inputBuffer.getChannelData(0);
+                let sum = 0;
+                for (let i = 0; i < ch.length; i++) {
+                    const v = encodeI8(ch[i]);
+                    pcmQueue.push(v);
+                    sum += v * v;
+                }
+                lastLevel = Math.sqrt(sum / Math.max(1, ch.length)) / 128;
+            };
+            silentSink = ctx.createGain();
+            silentSink.gain.value = 0; // keep the processor running, play nothing
+            micSource.connect(procNode);
+            procNode.connect(silentSink);
+            silentSink.connect(ctx.destination);
+            audioMode = 'mic';
+            audioActive = true;
+            packetsSent = 0;
+            if (modUsbFileName) modUsbFileName.innerText = 'Live microphone';
+            startPump();
+        } catch (err) {
+            setAudioStatus('Mic error: ' + (err && err.message ? err.message : err));
+        }
+    }
+
+    async function onFileChosen(file) {
+        if (!file) return;
+        try {
+            stopAudio();
+            const ctx = ensureAudioCtx();
+            const ab = await file.arrayBuffer();
+            const decoded = await ctx.decodeAudioData(ab);
+            fileSamples = resampleTo32k(decoded.getChannelData(0), decoded.sampleRate);
+            filePos = 0;
+            audioMode = 'file';
+            audioActive = true;
+            packetsSent = 0;
+            if (modUsbFileName) {
+                modUsbFileName.innerText = `${file.name} (${(fileSamples.length / FS).toFixed(1)} s)`;
+            }
+            startPump();
+        } catch (err) {
+            setAudioStatus('File error: ' + (err && err.message ? err.message : err));
+        }
+    }
+
     // --- Start / Stop ---
     function setStatus(running) {
         isRunning = running;
+        if (!running) stopAudio();
         if (lblModStatus) {
             lblModStatus.innerText = running ? 'MODULATING' : 'STOPPED';
             lblModStatus.className = running ? 'status-badge active' : 'status-badge stopped';
@@ -612,6 +790,23 @@ document.addEventListener('DOMContentLoaded', () => {
             if (el) el.addEventListener(evt, () => { refreshAll(); scheduleConfigSend(); });
         });
     });
+
+    // Switching away from USB audio releases the mic/file stream
+    if (cfgModSource) {
+        cfgModSource.addEventListener('change', () => { if (!srcIsUsb()) stopAudio(); });
+    }
+    if (modUsbMicBtn) modUsbMicBtn.addEventListener('click', () => { startMic(); });
+    if (modUsbFileBtn && modUsbFile) {
+        modUsbFileBtn.addEventListener('click', () => modUsbFile.click());
+    }
+    if (modUsbFile) {
+        modUsbFile.addEventListener('change', () => {
+            const f = modUsbFile.files && modUsbFile.files[0];
+            modUsbFile.value = '';
+            onFileChosen(f);
+        });
+    }
+    if (modUsbStopBtn) modUsbStopBtn.addEventListener('click', () => stopAudio());
 
     // Quick presets
     document.querySelectorAll('#panel-modulator .mod-tone-preset-btn').forEach((btn) => {

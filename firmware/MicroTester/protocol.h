@@ -18,18 +18,24 @@
 #define CMD_SIGMA_DELTA_START  0x32  // Payload: [pin(1)] [prescalerExp(1)] [bufSize_lo(1)] [bufSize_hi(1)] [data...]
 #define CMD_SIGMA_DELTA_STOP   0x33  // Stop Sigma-Delta DAC output
 #define CMD_SIGMA_DELTA_DATA   0x34  // Payload: [offset_lo(1)] [offset_hi(1)] [data...]
+#define CMD_SIGMA_DELTA_SINE   0x36  // Payload: [pin(1, lane is hardwired to PB5)] [freqHz_b0..3(4)]
+                                      // Exact sigma-delta sine on the SPI1 lane (mixer LO). Reply: PKT_SIGMA_DELTA_FREQ
 #define CMD_COMP_TEST     0x50  // Start component auto-test (no payload)
 #define CMD_COMP_STOP     0x51  // Cancel test
 #define CMD_COMP_SET_CAL  0x52  // Set hardware calibration: [vdda_mV(2)] [RL0..2(6)] [RH0..2(12)] [esrZero_x100(2, optional, backward compat)]
+                                 // The VDDA sent here is authoritative: the firmware must not
+                                 // overwrite it with a VREFINT auto-measurement.
 
 #define CMD_FR_START      0x60  // Frequency response analyzer: [outPin(1)] [inPin(1)] [directLimitHz_b0..3(4)]
 #define CMD_FR_STEP       0x61  // Measure one point: [freq_b0..3(4)] [mode(1)]  mode: 0=Direct, 1=Diode, 2=Sine (Σ-Δ ≤ 1 MHz)
 #define CMD_FR_STOP       0x62  // Stop FR analyzer (PWM off, pins Hi-Z)
 
 // SDR receiver (Phase 0): under-sampling capture + on-MCU DDC (see sdr_rx.h)
-#define CMD_SDR_START     0x70  // [fsKHz_lo(1)][fsKHz_hi(1)][wfFps(1)][pinIdx(1)][adcBits(1)]
+#define CMD_SDR_START     0x70  // [fsKHz_lo(1)][fsKHz_hi(1)][wfFps(1)][pinIdx(1)][adcBits(1)][mode(1, optional)]
 #define CMD_SDR_STOP      0x71
 #define CMD_SDR_TUNE      0x72  // [freqListen_b0..3(4)][if0Hz_lo(1)][if0Hz_hi(1, optional)]
+#define CMD_SDR_SNAP      0x73  // No payload: on the next loop pass the DDC ring is drained, refilled
+                                // and sent once as PKT_SDR_DDC (complex mode only)
 
 // Modulator: live AM / FM / SSB / Class-D generator (see modulator.h)
 #define CMD_MOD_START     0x80
@@ -40,16 +46,24 @@
                                 // [devInc_b0..3(4)][ssbLevelQ15(2)][gainQ8_lo(2)][offsetQ7(1)]
                                 // [normTargetPct(1)][classDCarrierHz_b0..3(4)]
 
+#define CMD_MOD_AUDIO_DATA 0x83  // [int8 PCM samples ...] at MOD_FS (32 kHz); streamed
+                                 // from the browser into the MOD_SRC_USB envelope source
+
 // Device to Host Packets
 #define PKT_VOLTMETER_DATA     0x10
 #define PKT_OSCILLOSCOPE_DATA  0x12
 #define PKT_SIGMA_DELTA_READY  0x35  // Reply when Sigma-Delta DAC bitstream is loaded and playback started
-#define PKT_COMP_RESULT        0x50  // Component test result
+#define PKT_SIGMA_DELTA_FREQ   0x36  // Reply to CMD_SIGMA_DELTA_SINE: [actualFreq_b0..3(4)] really programmed
+#define PKT_COMP_RESULT        0x50  // Component test result (CompResult, 20 bytes, see comp_tester.h)
 #define PKT_COMP_ESR_TABLE     0x51  // ESR table: [n(1)] + n x [freqHz(4)] [esr_x100(2)] [td_x10000(2)] [flags(2)]
+#define PKT_COMP_LC_WAVE       0x52  // LC mode ring capture: [fsWaveKHz(4)] [f0rawHz(4)] [sig_x1000(4)] [flags(2)] [rdc_x100(4)] [n(2)] [n x sample(2)]
 #define PKT_FR_DATA            0x60  // FR point reply: [freq_b0..3(4)] [mode(1)] [value_b0..3(4)]
 
 #define PKT_SDR_WF             0x70  // [seq(1)][meta(1)][512 log-mag bins]; bin k = k*fs/1024 Hz; meta bit0 = zone parity
 #define PKT_SDR_AUDIO          0x71  // [seq(1)][meta(1)][int8 samples at fs/32 (31.25 kS/s @ 1 MSps)]
+#define PKT_SDR_DDC            0x73  // [seq(1)][meta(1)][ring-depth worth of DDC channel samples]
+                                     // complex mode: interleaved int8 or int16-LE I/Q pairs
+                                     // meta: bit0 parity, bit1 = 16-bit comps, bit2 = complex, bits3-4 = CIC R code
 
 // Command structure from Host (Variable length payload)
 // [CMD (1 byte)] [PayloadLength (1 byte)] [Payload...]

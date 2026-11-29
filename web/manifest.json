@@ -1,8 +1,8 @@
 {
-  "name": "MicroTester RV1.5",
+  "name": "MicroTester RV1.7",
   "short_name": "MicroTester",
-  "version": "rv1.5",
-  "description": "STM32 Oscilloscope, Component Tester, Signal Generator & Voltmeter",
+  "version": "rv1.7",
+  "description": "STM32 Oscilloscope, Multimeter, Component Tester, Signal Generator",
   "start_url": "start.html",
   "scope": "./",
   "display": "standalone",

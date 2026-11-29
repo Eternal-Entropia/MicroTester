@@ -8,11 +8,10 @@
 #include "sigma_delta_dac.h"
 #include "comp_tester.h"
 #include "freq_resp.h"
+#include "sine_lut.h"
 #include "Adafruit_TinyUSB.h"
 #include <math.h>
 #include <string.h>
-
-#if defined(ARDUINO_ARCH_STM32)
 
 // ------------------------------------------------------------------ memory
 // SDR is exclusive with the oscilloscope/DAC modes, so it overlays the shared
@@ -20,9 +19,7 @@
 #define SDR_FFT_N        1024
 #define SDR_WF_BINS      (SDR_FFT_N / 2)
 #define SDR_CAP_BYTES    24576
-#define SDR_CAP_MASK     (SDR_CAP_BYTES - 1)
-#define SDR_AUD_RING     2048
-#define SDR_AUD_MASK     (SDR_AUD_RING - 1)
+#define SDR_AUD_RING     4096
 #define SDR_AUD_CHUNK    240
 #define SDR_LUT_N        1024
 
@@ -40,8 +37,10 @@ typedef struct {
     float    tw_s[SDR_FFT_N / 2];           // twiddle sin
     int8_t   nco_lut[SDR_LUT_N];            // cosine LO table (q8)
     uint8_t  aud_ring[SDR_AUD_RING];        // decimated audio output ring (int8 or int16 LE)
-    uint8_t  wf_buf[2 + SDR_WF_BINS];       // [seq][meta][bins]
-    uint8_t  aud_pkt[2 + SDR_AUD_CHUNK * 2]; // [seq][meta][samples] (room for int16 mode)
+    // USB packet assembly buffers: [PKT hdr(3)][seq][meta][samples/bins] built
+    // in place, so each packet goes out with ONE robust_write instead of two.
+    uint8_t  wf_buf[3 + 2 + SDR_WF_BINS];       // [hdr][seq][meta][bins]
+    uint8_t  aud_pkt[3 + 2 + SDR_AUD_CHUNK * 2]; // [hdr][seq][meta][samples] (room for int16 mode)
 } SdrMem;
 
 typedef char sdr_size_check[(sizeof(SdrMem) <= SHARED_MEM_POOL_SIZE) ? 1 : -1];
@@ -62,13 +61,37 @@ static uint8_t  s_adc_bits = 8;       // 8 or 12: ADC resolution + DMA width + a
 static uint32_t s_cap_samp = SDR_CAP_BYTES;   // capture ring depth in SAMPLES
 static uint32_t s_samp_shift = 0;     // 0 (8-bit) or 1 (12-bit); byte-pos = sample << shift
 
-static volatile uint32_t s_nco_phase = 0;
-static volatile int32_t  s_nco_inc = 0;
+// Spectrum analyzer: complex DDC (I/Q, no image fold) + selectable CIC R.
+// s_aud_bps = bytes per stored sample-unit (1 sample-unit = 1 I/Q pair in
+// complex mode), s_aud_cap = ring depth in sample-units (always a power of 2:
+// 2048/1, 2048/2, 2048/4). Amplitude scale is R-independent (CIC gain R^3 is
+// divided out per chain), so dB readings are comparable across R.
+static uint8_t  s_cplx = 0;           // complex I/Q DDC mode (analyzer)
+static uint8_t  s_rcode = 0;          // CIC R code: R = 32 >> rcode (0..3)
+static uint32_t s_cic_shift = 15;     // per-chain output shift (log2(R^3))
+static uint32_t s_aud_bps = 1;        // bytes per sample-unit in aud_ring
+static uint32_t s_aud_cap = SDR_AUD_RING;     // ring depth in sample-units
+static uint32_t s_snap_cap = 1024;    // snapshot units = 2048 payload bytes, independent of ring size
+
+// NOT volatile on purpose: phase and increment are only touched from the same
+// main-loop context (sdr_rx_tune() runs from the USB command handler, the DDC
+// below runs from sdr_rx_loop()). Register-caching them across the whole DDC
+// chunk saves one load + one store per sample against the 1.5 Msps ceiling.
+static uint32_t s_nco_phase = 0;
+static int32_t  s_nco_inc = 0;
 
 static int32_t s_cic_i0, s_cic_i1, s_cic_i2;
 static int32_t s_cic_d1, s_cic_d2, s_cic_d3;
 static uint8_t s_cic_cnt = 0;
 static int32_t s_dclp = 0;   // slow-tracking input DC estimate (kills ADC off x LO tone)
+
+// Complex mode: second (Q) CIC chain. The I chain reuses s_cic_* above.
+static int32_t s_cic_q0, s_cic_q1, s_cic_q2;
+static int32_t s_cic_qd1, s_cic_qd2, s_cic_qd3;
+
+// Snapshot handshake (complex mode): 0 = idle, 1 = armed (drain the ring on
+// the next loop pass), 2 = capturing until the ring holds a full snapshot.
+static uint8_t  s_snap_state = 0;
 
 static uint16_t s_aud_wr = 0, s_aud_rd = 0;
 static uint8_t  s_aud_seq = 0, s_wf_seq = 0;
@@ -113,9 +136,6 @@ static uint8_t sdr_adc_ch(int pin) {
     }
 }
 
-uint32_t sdr_rx_get_fs(void) { return s_fs_hz; }
-bool sdr_rx_active(void)     { return s_running; }
-
 // ------------------------------------------------------------------ setup
 static void sdr_build_tables(void) {
     const float PI2 = 6.283185307179586f;
@@ -127,8 +147,17 @@ static void sdr_build_tables(void) {
         SDR->tw_s[k] = sinf(PI2 * (float)k / (float)SDR_FFT_N);
     }
     for (uint16_t i = 0; i < SDR_LUT_N; i++) {
-        float v = 127.0f * cosf(PI2 * (float)i / (float)SDR_LUT_N);
-        SDR->nco_lut[i] = (int8_t)((v >= 0.0f) ? (v + 0.5f) : (v - 0.5f));
+        // Cosine LO table derived from the shared sine LUT: cos(p) = sin(p+90deg)
+        // = SIN256[idx + 64]. Linear interpolation restores the 1024-point
+        // phase grid (interp error ~1.2e-4 sine units, well under one q7 LSB),
+        // and the Q15->q7 conversion keeps the same +-127 range the NCO loop
+        // expects (mix gain unchanged).
+        const uint32_t b = ((uint32_t)i >> 2) + (SINE_LUT_N / 4u);
+        const int32_t a  = SIN256[b & SINE_LUT_MASK];
+        const int32_t c  = SIN256[(b + 1u) & SINE_LUT_MASK];
+        const int32_t v  = a + (((c - a) * (int32_t)(i & 3)) >> 2);
+        const int32_t q  = ((v * 127) + 16384) >> 15;   // Q15 -> +-127
+        SDR->nco_lut[i] = (int8_t)q;
     }
     s_tables_ok = true;
 }
@@ -140,7 +169,8 @@ static inline uint32_t sdr_pos(void) {
     return p;
 }
 
-void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits) {
+void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits,
+                  uint8_t modeBits) {
     if (!s_tables_ok) sdr_build_tables();
     if (fsKHz < 200) fsKHz = SDR_FS_DEFAULT_KHZ;
     if (fsKHz > 1500) fsKHz = 1500;
@@ -154,6 +184,15 @@ void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits
     s_adc_bits = adcBits;
     s_samp_shift = (adcBits == 12) ? 1 : 0;
     s_cap_samp = SDR_CAP_BYTES >> s_samp_shift;          // same pool, half depth in 12-bit
+
+    // Analyzer mode: bit0 = complex DDC, bits1-2 = CIC R code (R = 32 >> code).
+    s_cplx = (modeBits & 0x01) ? 1u : 0u;
+    s_rcode = (modeBits >> 1) & 3u;
+    s_cic_shift = 15u - 3u * s_rcode;                    // CIC gain R^3, R = 32>>rcode
+    s_aud_bps = (s_cplx ? 2u : 1u) << s_samp_shift;      // 1, 2, 2, or 4 bytes per unit
+    s_aud_cap = SDR_AUD_RING / s_aud_bps;
+    s_snap_cap = 2048u / s_aud_bps;                      // 1024 int8 pairs / 512 int16 pairs
+
     s_tim_period = 84000000UL / ((uint32_t)fsKHz * 1000UL);
     if (s_tim_period < 2) s_tim_period = 2;
     s_fs_hz = 84000000UL / s_tim_period;
@@ -163,8 +202,11 @@ void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits
     s_nco_inc = 0;
     s_cic_i0 = s_cic_i1 = s_cic_i2 = 0;
     s_cic_d1 = s_cic_d2 = s_cic_d3 = 0;
+    s_cic_q0 = s_cic_q1 = s_cic_q2 = 0;
+    s_cic_qd1 = s_cic_qd2 = s_cic_qd3 = 0;
     s_cic_cnt = 0;
     s_dclp = 0;
+    s_snap_state = 0;
     s_aud_wr = 0; s_aud_rd = 0;
     s_aud_seq = 0; s_wf_seq = 0;
     s_parity = 0;
@@ -335,92 +377,181 @@ static void sdr_send_wf(uint32_t pos) {
     }
     sdr_fft();
 
-    SDR->wf_buf[0] = s_wf_seq++;
-    SDR->wf_buf[1] = s_parity | ((s_adc_bits == 12) ? 0x02 : 0x00);
+    uint8_t* wf = SDR->wf_buf;
+    wf[0] = PKT_SDR_WF;
+    wf[1] = (2 + SDR_WF_BINS) & 0xFF;
+    wf[2] = ((2 + SDR_WF_BINS) >> 8) & 0xFF;
+    wf[3] = s_wf_seq++;
+    wf[4] = s_parity | ((s_adc_bits == 12) ? 0x02 : 0x00);
+    // 12-bit: real noise floor sits ~24 dB lower than the 8-bit one and
+    // would map to byte 0 (black waterfall) -> lift the display range so
+    // the floor keeps its usual row; true weak signals then appear below it.
+    const float db_off = (s_adc_bits == 12) ? 24.0f : 0.0f;
     for (uint16_t k = 0; k < SDR_WF_BINS; k++) {
         float m2 = re[k] * re[k] + im[k] * im[k];
         float db = 10.0f * log10f(m2 + 1.0e-9f);
-        // 12-bit: real noise floor sits ~24 dB lower than the 8-bit one and
-        // would map to byte 0 (black waterfall) -> lift the display range so
-        // the floor keeps its usual row; true weak signals then appear below it.
-        float db_off = (s_adc_bits == 12) ? 24.0f : 0.0f;
         int v = (int)((db + db_off) * 2.8f);
         if (v < 0) v = 0;
         if (v > 255) v = 255;
-        SDR->wf_buf[2 + k] = (uint8_t)v;
+        wf[5 + k] = (uint8_t)v;
     }
     // Bins 0..2 carry the ADC DC offset (always hot, white column at x=0);
     // Hann spreads that energy over ~4 bins -> substitute a quiet neighbor.
-    SDR->wf_buf[2] = SDR->wf_buf[6];
-    SDR->wf_buf[3] = SDR->wf_buf[6];
-    SDR->wf_buf[4] = SDR->wf_buf[6];
+    wf[5] = wf[9];
+    wf[6] = wf[9];
+    wf[7] = wf[9];
 
-    uint8_t hdr[3];
-    hdr[0] = PKT_SDR_WF;
-    hdr[1] = (2 + SDR_WF_BINS) & 0xFF;
-    hdr[2] = ((2 + SDR_WF_BINS) >> 8) & 0xFF;
     if (!usb_web.connected()) return;
-    if (!robust_write(hdr, 3) || !robust_write(SDR->wf_buf, 2 + SDR_WF_BINS)) return;
+    if (!robust_write(wf, 3 + 2 + SDR_WF_BINS)) return;
     usb_web.flush();
 }
 
 // --------------------------------------------------------------- DDC + CIC
-static inline void sdr_ddc_range(uint32_t start, uint32_t count) {
-    const uint8_t* cap8 = SDR->cap;
-    const uint16_t* cap16 = (const uint16_t*)SDR->cap;
-    uint32_t cmask = s_cap_samp - 1;
-    uint32_t shift = s_samp_shift;
-    for (uint32_t i = 0; i < count; i++) {
-        int16_t xc;
-        if (shift == 0) xc = (int16_t)cap8[(start + i) & cmask] - 128;
-        else            xc = (int16_t)cap16[(start + i) & cmask] - 2048;
-        // 1-pole DC blocker, tau ~2k samples (fc ~75 Hz @ 1 MP): far below the
-        // wanted alias band (>= IF0 - bw/2), removes the DC x NCO product.
-        s_dclp += (xc - s_dclp) >> 11;
-        int16_t xcd = (int16_t)(xc - s_dclp);
-        int8_t c = SDR->nco_lut[(s_nco_phase >> 22) & (SDR_LUT_N - 1)];
-        s_nco_phase += (uint32_t)s_nco_inc;
+// Per-sample DSP core: DC blocker + NCO mix + CIC integrator/comb. Inlined
+// into specialized loops below so the 8-bit/12-bit fetch (shift branch,
+// int16 conversion) is resolved once per ddc_range() call instead of once per
+// sample, and the output clamp limits become call-constant registers instead
+// of a mode branch inside the decimation path.
 
-        int32_t mix = ((int32_t)xcd * (int32_t)c) >> 7;
-        s_cic_i0 += mix;
-        if (++s_cic_cnt >= 32) {
-            s_cic_cnt = 0;
-            s_cic_i1 += s_cic_i0;
-            s_cic_i2 += s_cic_i1;
-            int32_t c1 = s_cic_i2 - s_cic_d1; s_cic_d1 = s_cic_i2;
-            int32_t c2 = c1 - s_cic_d2;       s_cic_d2 = c1;
-            int32_t c3 = c2 - s_cic_d3;       s_cic_d3 = c2;
-            int32_t v = c3 >> 15;             // CIC gain R^N = 32768
-            if (shift == 0) {                 // out scale tracks input scale
-                if (v > 127) v = 127;
-                if (v < -128) v = -128;
-            } else {
-                if (v > 2047) v = 2047;
-                if (v < -2048) v = -2048;
-            }
+// Store one decimated output sample-unit (1 sample in real mode, 1 I/Q pair
+// in complex mode) into the audio ring.
+static inline void sdr_aud_store(int32_t vi, int32_t vq, int32_t out_max, int32_t out_min) {
+    if (vi > out_max) vi = out_max;
+    else if (vi < out_min) vi = out_min;
+    if (vq > out_max) vq = out_max;
+    else if (vq < out_min) vq = out_min;
 
-            // Drop oldest audio if the ring is full (loop stalled)
-            while ((uint16_t)(s_aud_wr - s_aud_rd) >= (SDR_AUD_RING >> shift)) s_aud_rd++;
-            // Positions are sample counts; byte offset is even in 16-bit mode,
-            // so a sample never straddles the ring wrap.
-            uint32_t off = (s_aud_wr & ((SDR_AUD_RING >> shift) - 1)) << shift;
-            if (shift == 0) {
-                SDR->aud_ring[off] = (uint8_t)((int8_t)v);
-            } else {
-                uint16_t u = (uint16_t)v;               // int16 LE, -2048..2047
+    // Drop oldest audio if the ring is full (loop stalled)
+    while ((uint16_t)(s_aud_wr - s_aud_rd) >= s_aud_cap) s_aud_rd++;
+    // Positions are sample-unit counts; the byte offset is a multiple of
+    // s_aud_bps and the ring size is divisible by it, so a unit never
+    // straddles the ring wrap.
+    uint32_t off = (s_aud_wr & (s_aud_cap - 1)) * s_aud_bps;
+    switch (s_aud_bps) {
+        case 1:
+            SDR->aud_ring[off] = (uint8_t)((int8_t)vi);
+            break;
+        case 2:
+            if (s_cplx) {                       // interleaved int8 I/Q pair
+                SDR->aud_ring[off]     = (uint8_t)((int8_t)vi);
+                SDR->aud_ring[off + 1] = (uint8_t)((int8_t)vq);
+            } else {                            // int16 LE, -2048..2047
+                uint16_t u = (uint16_t)vi;
                 SDR->aud_ring[off]     = (uint8_t)(u & 0xFF);
                 SDR->aud_ring[off + 1] = (uint8_t)(u >> 8);
             }
-            s_aud_wr++;
+            break;
+        default: {                              // 4: int16 LE I/Q pair
+            uint16_t ui = (uint16_t)vi;
+            uint16_t uq = (uint16_t)vq;
+            SDR->aud_ring[off]     = (uint8_t)(ui & 0xFF);
+            SDR->aud_ring[off + 1] = (uint8_t)(ui >> 8);
+            SDR->aud_ring[off + 2] = (uint8_t)(uq & 0xFF);
+            SDR->aud_ring[off + 3] = (uint8_t)(uq >> 8);
+            break;
+        }
+    }
+    s_aud_wr++;
+}
+
+static inline void sdr_ddc_sample_real(int16_t xc, int32_t out_max, int32_t out_min) {
+    // 1-pole DC blocker, tau ~2k samples (fc ~75 Hz @ 1 MP): far below the
+    // wanted alias band (>= IF0 - bw/2), removes the DC x NCO product.
+    s_dclp += (xc - s_dclp) >> 11;
+    const int16_t xcd = (int16_t)(xc - s_dclp);
+    const int8_t c = SDR->nco_lut[(s_nco_phase >> 22) & (SDR_LUT_N - 1)];
+    s_nco_phase += (uint32_t)s_nco_inc;
+
+    const int32_t mix = ((int32_t)xcd * (int32_t)c) >> 7;
+    // Hogenauer CIC N=3: ALL integrators run at the input rate and the combs
+    // tap consecutive decimated ticks. Integrating i1/i2 only every R-th
+    // sample collapses the chain to a single moving average (N=1), which
+    // with the R^3 output shift killed the audio level by 1/R^2.
+    s_cic_i0 += mix;
+    s_cic_i1 += s_cic_i0;
+    s_cic_i2 += s_cic_i1;
+    if (++s_cic_cnt >= (uint8_t)(32u >> s_rcode)) {
+        s_cic_cnt = 0;
+        int32_t c1 = s_cic_i2 - s_cic_d1; s_cic_d1 = s_cic_i2;
+        int32_t c2 = c1 - s_cic_d2;       s_cic_d2 = c1;
+        int32_t c3 = c2 - s_cic_d3;       s_cic_d3 = c2;
+        int32_t v = c3 >> s_cic_shift;    // CIC gain R^N divided out
+        sdr_aud_store(v, 0, out_max, out_min);
+    }
+}
+
+// Complex DDC: the same NCO feeds BOTH chains. The Q chain multiplies with
+// -sin(p), which is the cosine LUT read one quarter turn ahead
+// (cos(p + 90deg) = -sin(p)), so y = I + jQ = x * e^{-jp} is a true
+// down-conversion: no image folding, full +-fs_out/2 span per tune.
+static inline void sdr_ddc_sample_cplx(int16_t xc, int32_t out_max, int32_t out_min) {
+    s_dclp += (xc - s_dclp) >> 11;
+    const int16_t xcd = (int16_t)(xc - s_dclp);
+    const uint32_t idx = (s_nco_phase >> 22) & (SDR_LUT_N - 1);
+    const int8_t c = SDR->nco_lut[idx];
+    const int8_t sneg = SDR->nco_lut[(idx + (SDR_LUT_N / 4)) & (SDR_LUT_N - 1)];
+    s_nco_phase += (uint32_t)s_nco_inc;
+
+    const int32_t mi = ((int32_t)xcd * (int32_t)c) >> 7;
+    const int32_t mq = ((int32_t)xcd * (int32_t)sneg) >> 7;
+    // Same Hogenauer rule as the real chain: both CIC chains integrate at fs.
+    s_cic_i0 += mi;
+    s_cic_q0 += mq;
+    s_cic_i1 += s_cic_i0;
+    s_cic_q1 += s_cic_q0;
+    s_cic_i2 += s_cic_i1;
+    s_cic_q2 += s_cic_q1;
+    if (++s_cic_cnt >= (uint8_t)(32u >> s_rcode)) {
+        s_cic_cnt = 0;
+        int32_t c1 = s_cic_i2 - s_cic_d1; s_cic_d1 = s_cic_i2;
+        int32_t c2 = c1 - s_cic_d2;       s_cic_d2 = c1;
+        int32_t c3 = c2 - s_cic_d3;       s_cic_d3 = c2;
+        int32_t d1 = s_cic_q2 - s_cic_qd1; s_cic_qd1 = s_cic_q2;
+        int32_t d2 = d1 - s_cic_qd2;       s_cic_qd2 = d1;
+        int32_t d3 = d2 - s_cic_qd3;       s_cic_qd3 = d2;
+        sdr_aud_store(c3 >> s_cic_shift, d3 >> s_cic_shift, out_max, out_min);
+    }
+}
+
+static void sdr_ddc_range(uint32_t start, uint32_t count) {
+    const uint8_t* cap8 = SDR->cap;
+    const uint16_t* cap16 = (const uint16_t*)SDR->cap;
+    const uint32_t cmask = s_cap_samp - 1;
+    if (s_cplx) {
+        if (s_samp_shift == 0) {
+            for (uint32_t i = 0; i < count; i++) {
+                sdr_ddc_sample_cplx((int16_t)((int16_t)cap8[(start + i) & cmask] - 128), 127, -128);
+            }
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                sdr_ddc_sample_cplx((int16_t)((int16_t)cap16[(start + i) & cmask] - 2048), 2047, -2048);
+            }
+        }
+        return;
+    }
+    if (s_samp_shift == 0) {
+        for (uint32_t i = 0; i < count; i++) {
+            sdr_ddc_sample_real((int16_t)((int16_t)cap8[(start + i) & cmask] - 128), 127, -128);
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            sdr_ddc_sample_real((int16_t)((int16_t)cap16[(start + i) & cmask] - 2048), 2047, -2048);
         }
     }
 }
 
 // --------------------------------------------------------------- audio TX
+// Real-mode demod stream only; in complex (analyzer) mode the channel data
+// leaves the MCU as PKT_SDR_DDC snapshots instead.
+// 12-bit ADC samples are packed into int8 on the wire (>>4): the measured F401
+// budget at fs=1 MHz was ddc 580 + usb 315 + wf 125 = 1019 ms/s, so halving
+// the audio bytes removes ~150 ms/s without changing fs or the 500-kHz grid.
+// meta bit1 = 12-bit source, bit2 = int8-packed (host expands <<4).
 static void sdr_send_audio(void) {
-    uint32_t shift = s_samp_shift;
-    uint32_t ring_samp = SDR_AUD_RING >> shift;           // ring depth in samples
-    uint32_t chunk_bytes = (uint32_t)SDR_AUD_CHUNK << shift;
+    if (s_cplx) return;
+    uint32_t ring_samp = s_aud_cap;                       // ring depth in samples
+    const bool packed12 = (s_adc_bits == 12);
+    uint32_t chunk_bytes = SDR_AUD_CHUNK;                 // always 240 bytes on the wire
     uint8_t* pkt = SDR->aud_pkt;
     const uint8_t* ring = SDR->aud_ring;
     for (uint8_t n = 0; n < 3; n++) {
@@ -428,26 +559,88 @@ static void sdr_send_audio(void) {
         uint16_t avail = (uint16_t)(s_aud_wr - s_aud_rd);
         if (avail < SDR_AUD_CHUNK) return;
 
-        pkt[0] = s_aud_seq++;
-        pkt[1] = s_parity | ((s_adc_bits == 12) ? 0x02 : 0x00);
+        // Header goes straight into the packet buffer -> single USB write
+        // per packet (payload = [seq][meta][samples], 2 + chunk_bytes bytes).
+        pkt[0] = PKT_SDR_AUDIO;
+        pkt[1] = (2 + chunk_bytes) & 0xFF;
+        pkt[2] = ((2 + chunk_bytes) >> 8) & 0xFF;
+        pkt[3] = s_aud_seq++;
+        pkt[4] = (uint8_t)(s_parity | (packed12 ? 0x06 : 0x00));
         // byte offset on the ring; always even in 16-bit mode -> no torn sample
-        uint32_t rb = (uint32_t)(s_aud_rd & (ring_samp - 1)) << shift;
-        if (rb + chunk_bytes <= SDR_AUD_RING) {
-            memcpy(&pkt[2], &ring[rb], chunk_bytes);
+        uint32_t rb = (uint32_t)(s_aud_rd & (ring_samp - 1)) * s_aud_bps;
+        if (packed12) {
+            // Pack each int16 LE sample to int8 with a 4-bit right shift.
+            const uint32_t rm = SDR_AUD_RING - 1;
+            for (uint16_t i = 0; i < SDR_AUD_CHUNK; i++) {
+                uint32_t off = (rb + 2u * i) & rm;
+                int16_t v = (int16_t)(ring[off] | (ring[(off + 1) & rm] << 8));
+                pkt[5 + i] = (uint8_t)(v >> 4);
+            }
+        } else if (rb + chunk_bytes <= SDR_AUD_RING) {
+            memcpy(&pkt[5], &ring[rb], chunk_bytes);
         } else {
             uint32_t part = SDR_AUD_RING - rb;
-            memcpy(&pkt[2], &ring[rb], part);
-            memcpy(&pkt[2 + part], &ring[0], chunk_bytes - part);
+            memcpy(&pkt[5], &ring[rb], part);
+            memcpy(&pkt[5 + part], &ring[0], chunk_bytes - part);
         }
         s_aud_rd += SDR_AUD_CHUNK;
 
-        uint8_t hdr[3];
-        hdr[0] = PKT_SDR_AUDIO;
-        hdr[1] = (2 + chunk_bytes) & 0xFF;
-        hdr[2] = ((2 + chunk_bytes) >> 8) & 0xFF;
-        if (!robust_write(hdr, 3) || !robust_write(pkt, 2 + chunk_bytes)) return;
+        if (!robust_write(pkt, 5 + chunk_bytes)) return;
         usb_web.flush();
     }
+}
+
+// --------------------------------------------------------------- DDC snapshot
+// Same idea as the ino's drain_usb_tx(): push the short tail of a packet out
+// as its own USB packet before anything else is queued, so the next packet
+// starts a clean transfer. Bounded, keeps the TinyUSB task alive.
+static void sdr_drain_tx(void) {
+    uint32_t t0 = millis();
+    while ((millis() - t0) < 25) {
+        usb_web.flush();
+        #if defined(ARDUINO_ARCH_STM32)
+        TinyUSB_Device_Task();
+        if (tud_vendor_write_available() >= CFG_TUD_VENDOR_TX_BUFSIZE) return; // FIFO drained
+        #else
+        return;
+        #endif
+    }
+}
+
+// One-shot snapshot of the DDC channel ring (complex mode only, armed by
+// sdr_rx_snap()). The AUDIO ring is 4096 bytes for smooth streaming; a
+// snapshot still takes only its last 2048 bytes: 1024 int8 I/Q pairs (or 512
+// int16 pairs). Sent as [PKT_SDR_DDC][len16][seq][meta][data] with the data
+// written straight from the ring in two segments across the wrap (no staging
+// buffer; the host reassembles by [type][len16]).
+static void sdr_send_ddc_snap(void) {
+    if (!usb_web.connected()) return;
+    uint8_t hdr[5];
+    uint16_t plen = (uint16_t)(2 + s_snap_cap * s_aud_bps);  // seq + meta + data
+    hdr[0] = PKT_SDR_DDC;
+    hdr[1] = plen & 0xFF;
+    hdr[2] = (plen >> 8) & 0xFF;
+    hdr[3] = s_aud_seq++;
+    hdr[4] = (uint8_t)(s_parity | (s_cplx ? 0x04 : 0x00) |
+                       ((s_adc_bits == 12) ? 0x02 : 0x00) | (s_rcode << 3));
+    if (!robust_write(hdr, 5)) return;
+
+    uint32_t bytes = 2048u;                                // fixed snapshot payload
+    uint32_t rb = (uint32_t)(s_aud_rd & (s_aud_cap - 1)) * s_aud_bps;
+    if (rb + bytes <= SDR_AUD_RING) {
+        robust_write(&SDR->aud_ring[rb], (uint16_t)bytes);
+    } else {
+        uint32_t part = SDR_AUD_RING - rb;
+        robust_write(&SDR->aud_ring[rb], (uint16_t)part);
+        robust_write(&SDR->aud_ring[0], (uint16_t)(bytes - part));
+    }
+    s_aud_rd += s_snap_cap;                 // drain: room for the next snapshot
+    usb_web.flush();
+    sdr_drain_tx();
+}
+
+void sdr_rx_snap(void) {
+    if (s_running && s_cplx && s_snap_state == 0) s_snap_state = 1;
 }
 
 // --------------------------------------------------------------- main loop
@@ -455,16 +648,26 @@ void sdr_rx_loop(void) {
     if (!s_running) return;
     if (!usb_web.connected()) return;
 
+    // Snapshot handshake: 1 -> drop stale ring content, then refill with
+    // fresh post-tune data and send one PKT_SDR_DDC when full. The DDC keeps
+    // being fed below while capturing (the completion check runs at the very
+    // end of this function), otherwise the ring would never fill.
+    if (s_snap_state == 1) {
+        s_aud_rd = s_aud_wr;
+        s_snap_state = 2;
+    }
+
     uint32_t pos = sdr_pos();
     uint32_t avail = (pos + s_cap_samp - s_last_pos) % s_cap_samp;
 
-    // TX whatever audio is ready even between capture chunks
-    if (avail < 1024) {
+    // Keep up with the ADC rate: process ALL new samples each pass (with a
+    // starvation cap), and amortize the blocking USB writes by sending up to
+    // three packets per pass. Smaller per-pass chunks made the DDC fall
+    // behind at 1 Msps -> the audio rate sagged and the worklet re-buffered.
+    if (avail < 1024 && s_snap_state == 0) {
         sdr_send_audio();
         return;
     }
-    // Starvation guard: if the loop fell way behind, skip the oldest region
-    // (threshold in samples: 16384 @8-bit, 8192 @12-bit where the ring is 12288)
     const uint32_t starve = 16384 >> s_samp_shift;
     if (avail > starve) {
         s_last_pos = (pos + s_cap_samp - starve) % s_cap_samp;
@@ -479,6 +682,9 @@ void sdr_rx_loop(void) {
     sdr_ddc_range(s_last_pos, avail);          // NCO + CIC -> audio ring
     s_last_pos = pos;
     sdr_send_audio();
-}
 
-#endif // ARDUINO_ARCH_STM32
+    if (s_snap_state == 2 && (uint16_t)(s_aud_wr - s_aud_rd) >= s_snap_cap) {
+        s_snap_state = 0;
+        sdr_send_ddc_snap();
+    }
+}

@@ -36,6 +36,31 @@ bool robust_write(const uint8_t* data, uint16_t len) {
     return written == len;
 }
 
+// Push whatever is still sitting in the WebUSB TX FIFO out as its own SHORT
+// USB packet before the next packet is queued. The stream auto-flushes only
+// when the 64-byte FIFO fills, so a small tail can sit in the FIFO while the
+// previous full-size packet is still in flight; the explicit flush() then
+// silently fails and the tail later leaves TOGETHER with whatever is written
+// next. The host parses packets from the start of every transferIn dispatch,
+// so a merged packet lands mid-stream and is dropped by every listener.
+// That froze the LC test: the ~2 KB ring waveform ends exactly on a full
+// 64-byte packet boundary, its 23-byte tail merged with the following result
+// packet, and PKT_COMP_RESULT never arrived at a dispatch start. Waiting here
+// (typically < 1 ms) until the FIFO drains guarantees the next packet starts
+// a clean USB transfer that ends on its own short packet.
+static void drain_usb_tx(void) {
+    uint32_t t0 = millis();
+    while ((millis() - t0) < 25) {
+        usb_web.flush();
+        #if defined(ARDUINO_ARCH_STM32)
+        TinyUSB_Device_Task();
+        if (tud_vendor_write_available() >= CFG_TUD_VENDOR_TX_BUFSIZE) return; // FIFO fully drained
+        #else
+        return;
+        #endif
+    }
+}
+
 void set_board_led(bool on) {
 #if defined(ARDUINO_ARCH_STM32)
   RCC->AHB1ENR |= RCC_AHB1ENR_GPIOCEN;
@@ -73,11 +98,15 @@ void setup() {
   TinyUSBDevice.setManufacturerDescriptor("MicroTester Team");
   TinyUSBDevice.setProductDescriptor("MicroTester Board");
 
-  // NOTE: CDC (SerialTinyUSB) intentionally removed from the build: the app
-  // never prints to it, all I/O goes through the usb_web vendor interface.
-  // build_opt.h sets -DCFG_TUD_CDC=0 to strip the CDC class driver (flash).
-  // To restore a debug console: re-add SerialTinyUSB.begin(115200) here,
-  // TinyUSB_Device_FlushCDC() in loop(), and drop the CFG_TUD_CDC=0 define.
+  // NOTE: the app never prints to the CDC port - all I/O goes through the
+  // usb_web vendor interface. MSC / HID / MIDI are switched off in
+  // mt_tusb_config.h; the CDC class itself stays compiled in because the
+  // Adafruit TinyUSB library declares TinyUSB_Device_Init() /
+  // TinyUSB_Device_Task() through the CDC class header (pulling in
+  // Adafruit_TinyUSB_API.h instead clashes with Adafruit_TinyUSB.h over the
+  // linkage of the same function).
+  // To restore a debug console: re-add SerialTinyUSB.begin(115200) here and
+  // TinyUSB_Device_FlushCDC() in loop().
 
   // Initialize LED (off until USB connected)
   set_board_led(false);
@@ -114,7 +143,8 @@ void loop() {
     uint8_t cmd = usb_web.read();
     uint8_t len = usb_web.read();
 
-    uint8_t payload[64];
+    // Large enough for a full CMD_MOD_AUDIO_DATA block (uint8 length <= 255).
+    uint8_t payload[256];
     uint8_t bytesRead = 0;
     uint32_t t0 = millis();
     while (bytesRead < len && (millis() - t0 < 50)) {
@@ -127,7 +157,7 @@ void loop() {
     }
 
     if (cmd == CMD_VOLT_START && len >= 2) {
-      AdcConfig cfg;
+      AdcConfig cfg = {};
       cfg.pin = payload[0];
       cfg.oversample = payload[1];
       cfg.isOscilloscope = false;
@@ -173,7 +203,7 @@ void loop() {
       usb_web.flush();
     }
     else if (cmd == CMD_OSC_START && len >= 10) {
-      AdcConfig cfg;
+      AdcConfig cfg = {};
       cfg.pinMask = payload[0];               // New: bitmask of active channels
       cfg.oversample = payload[1];
       cfg.rateKHz = (uint32_t)payload[2] | ((uint32_t)payload[3] << 8);
@@ -185,6 +215,8 @@ void loop() {
       cfg.enableBias = (len >= 11) ? (payload[10] != 0) : true;
       cfg.bitness12 = (len >= 12) ? (payload[11] != 0) : false;
       cfg.sessionId = (len >= 13) ? payload[12] : 0;
+      // Optional frame size: buckets = min/max pairs per frame, 0 = default 800
+      cfg.oscBuckets = (len >= 16) ? (uint16_t)(payload[14] | (payload[15] << 8)) : 0;
       // Trigger channel (for single mode, same as pin; for multi, first set bit)
       uint8_t pin = 0;
       for (uint8_t i = 0; i < 4; i++) {
@@ -193,6 +225,9 @@ void loop() {
       cfg.pin = (len >= 14) ? payload[13] : pin;
 
       modulator_stop_if_adc_source();
+      // The SDR receiver and the oscilloscope share ADC1/DMA2_Stream0/TIM2 and
+      // the 48 KB RAM pool - they can never run together.
+      sdr_rx_stop();
       oscMode = true;
       adc_sampler_stop();
       adc_sampler_start(cfg);
@@ -255,9 +290,35 @@ void loop() {
     else if (cmd == CMD_SIGMA_DELTA_STOP) {
       sigma_delta_dac_stop();
     }
+    else if (cmd == CMD_SIGMA_DELTA_SINE && len >= 5) {
+      // Exact sigma-delta sine (SDR mixer LO): replaces the PWM square of
+      // CMD_SIG_START on the mixer -- any requested frequency is realized
+      // within 0.005 Hz, no timer staircase. The bitstream is generated
+      // on-device (seeded warm-up), so the command takes ~20 ms for a 12 KB
+      // ring before playback starts.
+      pwm_gen_stop();       // never two LOs at once
+      modulator_stop();     // same SPI1/DMA2-Stream3 + shared-pool slot
+      sigma_delta_dac_stop();
+      uint32_t sineHz = (uint32_t)payload[1] |
+                        ((uint32_t)payload[2] << 8) |
+                        ((uint32_t)payload[3] << 16) |
+                        ((uint32_t)payload[4] << 24);
+      sigma_delta_dac_play_sine(payload[0], sineHz, 12288);
+      // reply with the really programmed frequency (still the same command
+      // framing the USB CDC carries as plain bytes: [type][len(2)][payload])
+      const uint32_t af = sigma_delta_dac_get_actual_freq();
+      const uint8_t sinePkt[7] = { PKT_SIGMA_DELTA_FREQ, 4, 0,
+                                  (uint8_t)(af & 0xFF), (uint8_t)((af >> 8) & 0xFF),
+                                  (uint8_t)((af >> 16) & 0xFF), (uint8_t)((af >> 24) & 0xFF) };
+      usb_web.write(sinePkt, 7);
+      usb_web.flush();
+    }
     else if (cmd == CMD_COMP_TEST) {
       modulator_stop();
       adc_sampler_stop();
+      // The FR analyser drives its sine onto PA7 - that is probe 1's ADC pin,
+      // so a running sweep has to go before the component test starts.
+      fr_stop();
       oscMode = false;
       uint8_t mode = 0;
       if (len >= 1) mode = payload[0];
@@ -348,10 +409,15 @@ void loop() {
       uint8_t wfFps = (len >= 3) ? payload[2] : 10;
       uint8_t pinIdx = (len >= 4) ? payload[3] : 0;
       uint8_t adcBits = (len >= 5) ? payload[4] : 8;
-      sdr_rx_start(fsKHz, wfFps, pinIdx, adcBits);
+      // mode (optional): bit0 = complex DDC (spectrum analyzer), bits1-2 = CIC R code
+      uint8_t modeBits = (len >= 6) ? payload[5] : 0;
+      sdr_rx_start(fsKHz, wfFps, pinIdx, adcBits, modeBits);
     }
     else if (cmd == CMD_SDR_STOP) {
       sdr_rx_stop();
+    }
+    else if (cmd == CMD_SDR_SNAP) {
+      sdr_rx_snap();
     }
     else if (cmd == CMD_SDR_TUNE && len >= 4) {
       uint32_t fListen = (uint32_t)payload[0] |
@@ -395,6 +461,10 @@ void loop() {
                            ((uint32_t)payload[31] << 24);
       modulator_apply(&mc);
     }
+    else if (cmd == CMD_MOD_AUDIO_DATA && len >= 1) {
+      // Browser-encoded int8 PCM at MOD_FS - feed the MOD_SRC_USB ring.
+      modulator_audio_write(payload, len);
+    }
     else if (cmd == CMD_MOD_START) {
       // Same exclusivity model as SDR/FR: shared SPI/DMA/TIM resources.
       pwm_gen_stop();
@@ -402,7 +472,7 @@ void loop() {
       comp_tester_stop();
       fr_stop();
       sdr_rx_stop();
-      if (modulator_source_is_adc()) {
+      if (modulator_source_is_adc() || modulator_source_is_usb()) {
         adc_sampler_stop();
         oscMode = false;
       }
@@ -465,6 +535,37 @@ void loop() {
   // 5. Check if Component Tester is done
   if (comp_tester_is_done()) {
     if (usb_web.connected()) {
+      // LC ring waveform first so the host caches it before the result
+      // (same pattern as the ESR table below). Only present in LC mode.
+      // Streamed in three writes (header + meta + samples) straight out of
+      // the capture buffer to keep a 2 KB staging buffer out of RAM.
+      uint32_t lcFs = 0, lcF0 = 0, lcSig = 0, lcRdc = 0;
+      uint16_t lcFlags = 0, lcN = 0;
+      const uint16_t* lcSamples = NULL;
+      if (comp_tester_get_lc_wave(&lcFs, &lcF0, &lcSig, &lcFlags, &lcRdc, &lcN, &lcSamples)) {
+        uint16_t lcLen = 20 + (uint16_t)lcN * 2;
+        uint8_t lcHdr[3];
+        lcHdr[0] = PKT_COMP_LC_WAVE;
+        lcHdr[1] = lcLen & 0xFF;
+        lcHdr[2] = (lcLen >> 8) & 0xFF;
+        uint8_t lcMeta[20];
+        lcMeta[0] = lcFs & 0xFF; lcMeta[1] = (lcFs >> 8) & 0xFF; lcMeta[2] = (lcFs >> 16) & 0xFF; lcMeta[3] = (lcFs >> 24) & 0xFF;
+        lcMeta[4] = lcF0 & 0xFF; lcMeta[5] = (lcF0 >> 8) & 0xFF; lcMeta[6] = (lcF0 >> 16) & 0xFF; lcMeta[7] = (lcF0 >> 24) & 0xFF;
+        lcMeta[8] = lcSig & 0xFF; lcMeta[9] = (lcSig >> 8) & 0xFF; lcMeta[10] = (lcSig >> 16) & 0xFF; lcMeta[11] = (lcSig >> 24) & 0xFF;
+        lcMeta[12] = lcFlags & 0xFF; lcMeta[13] = (lcFlags >> 8) & 0xFF;
+        lcMeta[14] = lcRdc & 0xFF; lcMeta[15] = (lcRdc >> 8) & 0xFF; lcMeta[16] = (lcRdc >> 16) & 0xFF; lcMeta[17] = (lcRdc >> 24) & 0xFF;
+        lcMeta[18] = lcN & 0xFF; lcMeta[19] = (lcN >> 8) & 0xFF;
+        robust_write(lcHdr, 3);
+        robust_write(lcMeta, 20);
+        if (lcSamples && lcN > 0) {
+          robust_write((const uint8_t*)lcSamples, (uint16_t)(lcN * 2));
+        }
+        usb_web.flush();
+        // The waveform ends exactly on a full-packet boundary: make its tail
+        // leave as its own short packet NOW, or the result below would merge
+        // into the same USB frame and the host would never parse it.
+        drain_usb_tx();
+      }
       // ESR table first so the host caches it before the result is displayed
       uint8_t tablePkt[48];
       uint8_t tableLen = 0;
@@ -474,6 +575,7 @@ void loop() {
         tablePkt[2] = 0;
         usb_web.write(tablePkt, 3 + tableLen);
         usb_web.flush();
+        drain_usb_tx(); // never let the result share a USB frame with the table tail
       }
       CompResult result = comp_tester_get_result();
       uint8_t packet[32];

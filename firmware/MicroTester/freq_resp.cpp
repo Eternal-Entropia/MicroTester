@@ -43,13 +43,24 @@ static bool fr_measure_dc(uint32_t* out) {
     const uint32_t rateKHz = 40;
     uint8_t overCount = (fr_oversampling == 0) ? 1 : fr_oversampling;
     uint64_t totalSum = 0;
+    // Sampling-grid phase per burst. capture_burst() starts TIM2 with a
+    // preloaded CNT, so the ADC grid can be shifted by a fraction of one
+    // sample period. With every burst at CNT=0 the grid always lands at the
+    // same offset from the drive edges, so the residual fractional-period
+    // error repeats identically and averaging cannot cancel it. Spreading
+    // the bursts over one grid period decorrelates that error.
+    const uint32_t gridTicks = 84000000UL / (rateKHz * 1000UL); // one sample period
+    const uint32_t stepTicks = gridTicks / overCount;
     for (uint32_t k = 0; k < overCount; k++) {
-        adc_sampler_capture_burst(fr_in_pin, fr_buf, FR_BUF_SIZE, rateKHz, 0);
+        const uint32_t phase = (uint32_t)(((uint64_t)k * stepTicks) % gridTicks);
+        adc_sampler_capture_burst(fr_in_pin, fr_buf, FR_BUF_SIZE, rateKHz, phase);
         uint64_t sum = 0;
         for (uint32_t i = 0; i < FR_BUF_SIZE; i++) sum += fr_buf[i];
-        totalSum += (sum / FR_BUF_SIZE);
+        // Accumulate the RAW sums and divide once at the end: dividing per
+        // burst truncated every mean to an integer and biased the average.
+        totalSum += sum;
     }
-    *out = (uint32_t)(totalSum / overCount);
+    *out = (uint32_t)(totalSum / ((uint64_t)overCount * FR_BUF_SIZE));
     fr_last_n = FR_BUF_SIZE;
     fr_last_rate_khz = rateKHz;
     return true;

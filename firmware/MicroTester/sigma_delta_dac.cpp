@@ -1,6 +1,7 @@
 #include "sigma_delta_dac.h"
 #include <Arduino.h>
 #include <math.h>
+#include "sine_lut.h"
 
 #define sd_dac_buffer (g_sharedMem.dac_standalone)
 
@@ -131,67 +132,102 @@ void sigma_delta_dac_play() {
     sd_dac_sync_ready = false;
 }
 
-#define SD_SINE_LUT_SIZE 256u
 #define SD_SINE_AMPL 0.75f
-#define SD_PI 3.14159265f
 
-static void sigma_delta_dac_generate_sine_table(uint8_t pin, uint32_t freqHz) {
+// Shared sine in float +-1.0 (from the flash Q15 table)
+static inline float sd_sine_f(uint32_t idx) {
+    return (float)SIN256[idx & SINE_LUT_MASK] * (1.0f / 32768.0f);
+}
+
+static uint32_t sd_gcd32(uint32_t a, uint32_t b) {
+    while (b) { const uint32_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+static uint32_t sd_lcm32(uint32_t a, uint32_t b) {
+    return a / sd_gcd32(a, b) * b;
+}
+
+// Generate a full-buffer sine bitstream for freqHz with a 32-bit phase
+// accumulator: inc = round(2^32 * f / bitclk), i.e. the generated frequency is
+// bitrate * inc / 2^32 == freqHz within 0.005 Hz at every bitrate. The old
+// byte-grid period quantization (error ~ f^2/bitrate, MHz-scale above 3 MHz)
+// is gone; the same 2nd-order modulator + warm-up double pass is kept.
+static void sigma_delta_dac_generate_sine_table(uint8_t pin, uint32_t freqHz, uint16_t maxRingBytes) {
+    (void)pin;
     if (freqHz < 1) freqHz = 1;
-    uint32_t maxBuf = sigma_delta_dac_get_max_buf_size();
+    const uint32_t maxBuf = sigma_delta_dac_get_max_buf_size();
+    uint32_t maxBits = (uint32_t)maxBuf * 8u;
+    // Optional short ring (fast re-parks, SDR mixer LO): the ring holds whole
+    // super-periods only, so the waveform is R identical copies of the same
+    // super-period either way -- spectral content does not depend on the
+    // ring length at all, every multiple of the super-period wraps seamlessly.
+    if (maxRingBytes && (uint32_t)maxRingBytes < maxBuf) {
+        maxBits = (uint32_t)maxRingBytes * 8u;
+    }
 
     // 1. Pick SPI prescaler: highest bitrate with (bitrate / freq) <= buffer bits
     uint32_t exp = 7;
     for (uint32_t e = 0; e <= 7; e++) {
         uint32_t br = 84000000UL >> (e + 1);
-        if (br / freqHz <= maxBuf * 8UL) { exp = e; break; }
+        if (br / freqHz <= maxBits) { exp = e; break; }
     }
     const uint32_t bitrate = 84000000UL >> (exp + 1);
-    uint32_t bpc = bitrate / freqHz; // bits per cycle (integer)
-    if (bpc < 2) bpc = 2;
-    if (bpc > maxBuf * 8UL) bpc = maxBuf * 8UL;
+    if (freqHz > bitrate / 2) freqHz = bitrate / 2;   // Nyquist guard
 
-    // 2. Byte-aligned multi-cycle choice minimizing frequency error
-    uint32_t maxK = (maxBuf * 8UL) / bpc;
-    if (maxK < 1) maxK = 1;
-    uint32_t bestBytes = maxBuf;
-    uint32_t bestTotal = bpc;
-    uint32_t bestK = 1;
-    uint32_t bestErr = 0xFFFFFFFFu;
-    for (uint32_t k = maxK; k >= 1; k--) {
-        uint64_t want = (uint64_t)k * bpc;
-        uint32_t bytes = (uint32_t)((want + 4) / 8);
-        if (bytes == 0 || bytes > maxBuf) continue;
-        uint32_t err = (bytes * 8u >= want) ? (uint32_t)(bytes * 8u - want) : (uint32_t)(want - bytes * 8u);
-        if (err < bestErr) {
-            bestErr = err;
-            bestBytes = bytes;
-            bestTotal = bytes * 8u;
-            bestK = k;
-            if (err == 0) break;
+    // 32-bit phase step: 1 cycle = 2^32 units, top 8 bits index SIN256.
+    // Generated frequency = bitrate * inc / 2^32 == freqHz within 0.005 Hz.
+    const uint32_t inc = (uint32_t)(((uint64_t)freqHz << 32) / bitrate);
+
+    // 2. Exact rational super-period: f = bitrate * N / D (reduced), phase walk
+    //    over D states; a buffer of lcm(D,8)*repeats bits holds integer periods,
+    //    so the DMA ring loops without a waveform discontinuity.
+    const uint32_t g = sd_gcd32(freqHz, bitrate);
+    uint32_t N = freqHz / g;
+    uint32_t D = bitrate / g;
+    uint32_t step = sd_lcm32(D, 8);                  // byte-aligned and D-multiple
+    if (step > maxBits) {
+        // Sine period longer than the buffer (f below the exact grid floor ~110
+        // Hz .. ~1 kHz): pick the closest N'/D' with byte-aligned denominator
+        // D' = 8*m fitting the buffer. The seam stays exact and the frequency
+        // error is <= bitrate/(16*m) < 0.06 Hz.
+        uint32_t bestM = maxBits / 8, bestN = 1;
+        uint64_t bestErr = 0xFFFFFFFFFFFFFFFFull;
+        for (uint32_t m = maxBits / 8; m >= 1; m--) {
+            const uint32_t Dp = 8u * m;
+            const uint32_t Np = (uint32_t)(((uint64_t)freqHz * Dp + bitrate / 2) / bitrate);
+            if (Np < 1 || 2u * Np > Dp) continue;    // keep 1 Hz floor + Nyquist
+            const uint64_t a = (uint64_t)Np * bitrate;
+            const uint64_t b = (uint64_t)freqHz * Dp;
+            const uint64_t err = (a > b) ? (a - b) : (b - a);
+            if (err < bestErr) { bestErr = err; bestN = Np; bestM = m; }
         }
+        N = bestN;
+        D = 8u * bestM;
+        step = D;                                    // 8 | D -> lcm == D
     }
+    const uint32_t repeats = maxBits / step;
+    const uint32_t totalBits = step * repeats;       // N*totalBits/D is integer
+    const uint32_t bytes = totalBits >> 3;
 
-    sd_dac_buf_len = (uint16_t)bestBytes;
+    sd_dac_buf_len = (uint16_t)bytes;
     sd_dac_prescaler = (uint8_t)exp;
-    sd_dac_actual_freq_hz = (uint32_t)(((uint64_t)bitrate * (uint64_t)bestK + (bestTotal / 2)) / bestTotal);
+    // Honest reported frequency: bitrate * N / D (== freqHz on the exact path)
+    sd_dac_actual_freq_hz = (uint32_t)(((uint64_t)bitrate * N + D / 2) / D);
 
-    memset(sd_dac_buffer, 0, bestBytes);
+    memset(sd_dac_buffer, 0, bytes);
 
-    // 3. 2nd-order sigma-delta modulator with warmup pass starting at phase 0.00 deg
-    float sd_sin_lut[SD_SINE_LUT_SIZE];
-    for (uint32_t i = 0; i < SD_SINE_LUT_SIZE; i++) {
-        sd_sin_lut[i] = sinf(2.0f * SD_PI * (float)i / (float)SD_SINE_LUT_SIZE);
-    }
-
-    const uint32_t inc = (uint32_t)((16777216.0f * (float)bestK) / (float)bestTotal);
-
+    // 3. 2nd-order sigma-delta modulator. Pass 0 settles the integrator state;
+    //    pass 1 records the buffer seeded with that settled state, so the ring
+    //    replays without re-warming (no transient burst at every wrap).
     float i1 = 0.0f, i2 = 0.0f, yp = 0.0f;
     for (uint32_t pass = 0; pass < 2; pass++) {
         uint32_t acc = 0;
-        for (uint32_t i = 0; i < bestTotal; i++) {
-            const float x = SD_SINE_AMPL * sd_sin_lut[acc >> 16];
+        if (pass == 0) { i1 = 0.0f; i2 = 0.0f; yp = 0.0f; }   // cold start once
+        // pass 1 continues from the pass-0 end state
+        for (uint32_t i = 0; i < totalBits; i++) {
+            const float x = SD_SINE_AMPL * sd_sine_f(acc >> 24);
             acc += inc;
-            if (acc >= (1u << 24)) acc -= (1u << 24);
             i1 += x - yp;
             i2 += i1 - yp;
             const uint8_t bit = (i2 >= 0.0f) ? 1 : 0;
@@ -206,15 +242,18 @@ static void sigma_delta_dac_generate_sine_table(uint8_t pin, uint32_t freqHz) {
 }
 
 // Play a sine wave generated by a 2nd-order sigma-delta modulator directly on-device
-void sigma_delta_dac_play_sine(uint8_t pin, uint32_t freqHz) {
-    sigma_delta_dac_generate_sine_table(pin, freqHz);
+// maxRingBytes: 0 = the longest possible ring (max buffer), otherwise cap the
+// ring (whole super-periods are kept, so the seam and the spectrum are exact
+// and unchanged -- see sigma_delta_dac_generate_sine_table).
+void sigma_delta_dac_play_sine(uint8_t pin, uint32_t freqHz, uint16_t maxRingBytes) {
+    sigma_delta_dac_generate_sine_table(pin, freqHz, maxRingBytes);
     sigma_delta_dac_play();
 }
 
 // Pre-load sine wave and DMA registers for synchronous hardware phase-lock trigger with ADC
 void sigma_delta_dac_prepare_sine_sync(uint8_t pin, uint32_t freqHz) {
     sigma_delta_dac_stop();
-    sigma_delta_dac_generate_sine_table(pin, freqHz);
+    sigma_delta_dac_generate_sine_table(pin, freqHz, 0);
     sd_dac_sync_ready = true;
 }
 

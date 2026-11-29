@@ -44,44 +44,56 @@
     // ---- Polyakov external-mixer mode ---------------------------------------
     // Hardware: the ADC input receives the IF of an external Polyakov mixer
     // (two anti-parallel Schottky diodes, second-harmonic conversion by the
-    // "Radio" 1977 scheme). The mixer LO is the device's own PWM square wave.
-    // Conversion: IF = RF - 2*LO  ->  LO = (RF - IF0)/2, so the whole
-    // 3-30 MHz range is covered with LO <= 15 MHz (PWM easy territory).
+    // "Radio" 1977 scheme). The mixer LO is the device's own EXACT sigma-delta
+    // sine on PB5 (CMD_SIGMA_DELTA_SINE, pi-filtered afterwards): IF = RF -
+    // 2*LO  ->  LO = (RF - IF0)/2, realized within 0.005 Hz for every value
+    // up to 15 MHz (mixer design ceiling). No PWM staircase -- every parking and
+    // every fs/2-grid node is exact, so there is no re-quantization anywhere.
     // The browser only remaps coordinates -- the firmware tune gets the
     // physical IF (listenHz - 2*LO) which always sits just above DC in zone 0
     // (direct orientation, parity 0): the wanted channel again appears at the
     // standard +8 kHz low IF. The waterfall labels RF = 2*LO + bin over the
     // window [2*LO, 2*LO + fs/2]; inside the window the LO rests and tuning is
-    // a pure NCO retune, at the window edge the LO re-quantizes to the PWM
-    // staircase (step ~ fLO^2/84e6, a few kHz at most).
-    const MIX_PINS = ['PA8', 'PA9', 'PA10', 'PB0', 'PB1', 'PB6', 'PB7', 'PB8', 'PA0', 'PB3', 'PB9'];
+    // a pure NCO retune.
+    // Park limits: LO 20 kHz .. 15 MHz. 15 MHz is the MIXER DESIGN ceiling --
+    // the pi-filter (200 pF / 1 uH / 200 pF, fc ~ 15.9 MHz) starts rolling
+    // off there and the sigma-delta image 42-f0 approaches its skirt, so a
+    // higher LO loses purity and coverage is already complete: RF = 2*LO +
+    // fs/2 window reaches ~30.5 MHz, the whole HF ham range (the front end
+    // itself is not designed above that). 21 MHz (bitstream Nyquist, 42
+    // Mbit / 2) stays a GENERATOR-level limit -- CMD_SIGMA_DELTA_SINE still
+    // accepts values above 15 MHz, the mixer parking just never asks for
+    // them. The sigma-delta sine ring is generated on-device (seeded
+    // warm-up) in ~20 ms per re-park; the 2 kHz floor belongs to the Manual
+    // field only.
     // Practical LOW-RF park floor (Hz): with the channel above 2*LO the mixer
     // side can never cross while wheeling, and the upper-side window stays
     // fully valid (no RF<0 ruler span). 2*20k = 40 kHz base of the window.
     const MIX_LO_FLOOR_HZ = 20000;
+    const MIX_LO_MAX_HZ = 15000000; // mixer design ceiling: pi-filter fc ~15.9M; generator Nyquist is 21M
     const MIX = {
         on: false,          // mixer mode active
         side: 1,            // window side: +1 direct upper sideband; -1 mirrored image
                             // window (only the Aligned mode uses -1)
         if0Nom: 8000,       // nominal channel position (firmware low-IF offset)
-        loPinIdx: 2,        // index into the firmware PWM PIN_MAP (0..10); default PA10 (TIM1_CH3)
         loMode: 'auto',     // 'auto': LO follows the tune; 'aligned': LO locked to the
-                            // fs/2 grid (harmonic windows); 'manual': user-typed, the
+                            // fs/2 grid; 'manual': user-typed, the
                             // parking never overrides it (empty register parks once)
-        hMax: 5,            // Aligned: max commutation harmonic (odd, 1..5)
-        alignH: 0,          // Aligned: harmonic index of the parked window (0 = n/a)
-        fb: false,          // Aligned fallback: the window is a plain ladder park
-                            // (the aligned grid had nothing better than a deep
-                            // h>=5 harmonic or no aligned window at all)
-        loReal: 0,          // last LO really produced by the timer, Hz. 0 = not parked yet;
+        fb: false,          // kept false: Aligned never uses an off-grid park
+        gap: false,         // Aligned: RF in a grid dead sliver; LO stays on the grid
+                            // (DC notch at an anchor / parking margin at a half-anchor)
+                            // -- status shows ALG GAP, never ALG FB.
+                            // The LO is always an exact fs/2 grid node.
+        loReal: 0,          // parked LO, Hz (the exact sine realizes it within
+                            // 0.005 Hz). 0 = not parked yet;
                             // deliberately NOT persisted: the LO is re-derived from the
                             // currently tuned frequency at every SDR start
         loSent: 0,          // exact Hz value sent to the firmware for that LO
         qfs: 0,             // RF anchor of the current window: direct windows span
                             // [qfs .. qfs+fs/2], mirrored ones [qfs-fs/2 .. qfs].
-                            // Equals 2*LO on fundamental windows, h*2*LO on the
-                            // Aligned commutation-harmonic windows (the anchor is
-                            // what the IF is measured against -- NOT the raw LO!)
+                            // Equals 2*LO everywhere: the Polyakov pair converts
+                            // on the 2nd LO harmonic, so the anchor IS what the
+                            // IF is measured against (NOT the raw LO!)
         loOwned: false,     // SDR started the LO -> SDR also stops it
         minRfHz: 60000,     // below this the LO-following math is pointless
     };
@@ -100,20 +112,18 @@
         const ab = parseInt(localStorage.getItem('sdr_adcbits'), 10);
         if (ab === 8 || ab === 12) S.adcBits = ab;
         MIX.on = localStorage.getItem('sdr_mix_on') === '1';
-        const mlp = parseInt(localStorage.getItem('sdr_mix_lopin'), 10);
-        // 0..3 only: TIM1/TIM3 pins; TIM2 (idx 8/9) fights the SDR capture timer
-        if (!isNaN(mlp) && mlp >= 0 && mlp <= 3) MIX.loPinIdx = mlp;
         // LO mode (Auto / Aligned / Manual); the LO value itself is never
         // restored -- it is re-derived from the tuned frequency at SDR start
         // (Auto/Aligned) or typed by the user (Manual). Migrate the old
-        // Auto/Manual flag of v21 sessions, also wipe stale keys.
+        // Auto/Manual flag of v21 sessions, also wipe stale keys (the LO pin
+        // and the harmonic budget died with the PWM LO -- PB5 sine now).
         const lom = localStorage.getItem('sdr_mix_mode');
         if (lom === 'aligned' || lom === 'manual' || lom === 'auto') MIX.loMode = lom;
         else if (localStorage.getItem('sdr_mix_auto') === '0') MIX.loMode = 'manual';
         localStorage.removeItem('sdr_mix_auto');
         localStorage.removeItem('sdr_mix_lomhz');
-        const hm = parseInt(localStorage.getItem('sdr_mix_hmax'), 10);
-        if (hm === 1 || hm === 3 || hm === 5) MIX.hMax = hm;
+        localStorage.removeItem('sdr_mix_lopin');
+        localStorage.removeItem('sdr_mix_hmax');
         const fs = parseInt(localStorage.getItem('sdr_fs'), 10);
         if (fs === 1500 || fs === 1000 || fs === 800 || fs === 500 || fs === 250) S.fsKHz = fs;
     } catch (e) { }
@@ -130,9 +140,7 @@
                 localStorage.setItem('sdr_adcbits', String(S.adcBits));
                 localStorage.setItem('sdr_fm_bw', String(S.fmBw));
                 localStorage.setItem('sdr_mix_on', MIX.on ? '1' : '0');
-                localStorage.setItem('sdr_mix_lopin', String(MIX.loPinIdx));
                 localStorage.setItem('sdr_mix_mode', MIX.loMode);
-                localStorage.setItem('sdr_mix_hmax', String(MIX.hMax));
                 localStorage.setItem('sdr_fs', String(S.fsKHz));
             } catch (e) { }
         }, 400);
@@ -162,7 +170,10 @@
                 const type = this.buf[pos];
                 const plen = this.buf[pos + 1] | (this.buf[pos + 2] << 8);
                 const ok = (type === PKT_SDR_WF && plen === WF_PL) ||
-                           (type === PKT_SDR_AUDIO && (plen === AUD_PL8 || plen === AUD_PL12));
+                           (type === PKT_SDR_AUDIO && (plen === AUD_PL8 || plen === AUD_PL12)) ||
+                           // sweep-analyzer snapshots stream past while the
+                           // radio tab is open: skip them by length, no resync
+                           (type === PKT_SDR_DDC && plen >= 66 && plen <= 2050 && (plen & 1) === 0);
                 if (!ok) { pos += 1; continue; }     // resync: drop byte
                 if (L < 3 + plen) break;             // incomplete: wait
                 const seq = this.buf[pos + 3];
@@ -178,7 +189,50 @@
 
     const stats = { wf: 0, aud: 0, gaps: 0, wfSeq: null, audSeq: null };
 
+    // Compact frame-timing log: last 160 frames with arrival time, sequence,
+    // inter-arrival interval and byte count. Silent by default: one summary
+    // line per second; sdrLog(true) enables per-frame output, sdrLog(40)
+    // prints the last 40 frames as a table.
+    const PKTLOG = {
+        verbose: false, t0: performance.now(), ring: [], last: Object.create(null),
+        secN: 0, secMin: Infinity, secMax: 0, secGaps: 0, secT: performance.now(),
+    };
+    const PKT_TAG = { 0x70: 'W', 0x71: 'A', 0x73: 'D', 0x74: 'S' };
+    function frameLog(type, seq, payload) {
+        const now = performance.now();
+        const dt = PKTLOG.last[type] === undefined ? 0 : now - PKTLOG.last[type];
+        PKTLOG.last[type] = now;
+        const rel = (now - PKTLOG.t0).toFixed(1);
+        PKTLOG.ring.push({ t: +rel, p: PKT_TAG[type] || '?', s: seq, d: +dt.toFixed(1), b: payload.length });
+        if (PKTLOG.ring.length > 160) PKTLOG.ring.shift();
+        if (type === PKT_SDR_AUDIO && dt > 0) {
+            PKTLOG.secN++;
+            PKTLOG.secMin = Math.min(PKTLOG.secMin, dt);
+            PKTLOG.secMax = Math.max(PKTLOG.secMax, dt);
+            if (Math.abs(dt - 7.68) > 2) PKTLOG.secGaps++;
+        }
+        if (PKTLOG.verbose) {
+            console.debug('[SDR] frame ' + rel + 'ms ' + (PKT_TAG[type] || '?') + '#' + seq +
+                ' dt=' + dt.toFixed(1) + 'ms ' + payload.length + 'B');
+        }
+        if (now - PKTLOG.secT >= 1000) {
+            if (PKTLOG.secN) {
+                console.info('[SDR] AUD ' + PKTLOG.secN + '/s  dt ' + PKTLOG.secMin.toFixed(1) +
+                    '..' + PKTLOG.secMax.toFixed(1) + 'ms  gaps ' + PKTLOG.secGaps);
+            }
+            PKTLOG.secN = 0; PKTLOG.secMin = Infinity; PKTLOG.secMax = 0;
+            PKTLOG.secGaps = 0; PKTLOG.secT = now;
+        }
+    }
+    window.sdrLog = function (arg) {
+        if (arg === true) { PKTLOG.verbose = true; console.info('[SDR] per-frame log ON'); return; }
+        if (arg === false) { PKTLOG.verbose = false; console.info('[SDR] per-frame log OFF'); return; }
+        console.table(PKTLOG.ring.slice(-(typeof arg === 'number' ? arg : 40)));
+    };
+    console.info('[SDR] frame log: sdrLog(true) = per-frame, sdrLog(40) = last 40 frames');
+
     const framer = new SdrFramer((type, seq, meta, payload) => {
+        frameLog(type, seq, payload);
         if (type === PKT_SDR_WF) {
             stats.wf++;
             if (stats.wfSeq !== null && seq !== ((stats.wfSeq + 1) & 0xFF)) stats.gaps++;
@@ -565,24 +619,11 @@
     requestAnimationFrame(specLoop);
 
     // ---- Mixer helpers -------------------------------------------------------
-    // Firmware-exact PWM frequency math (same split as pwm_generator.js:
-    // pc = floor(84e6/Hz), psc = floor(pc/65536)+1, ticks = floor(pc/psc),
-    // real = 84e6/(psc*ticks)). The firmware re-decodes a sent Hz into the
-    // same (pc, psc, ticks), so this predicts the LO the timer really makes.
-    function mixPwmReal(f) {
-        const CLK = 84000000;
-        f = Math.round(Math.max(1, Math.min(42000000, f)) || 1);
-        const pc = Math.max(1, Math.floor(CLK / f));
-        const psc = Math.floor(pc / 65536) + 1;
-        const ticks = Math.max(1, Math.floor(pc / psc));
-        return CLK / (psc * ticks);
-    }
-    // physical IF the mixer puts on the ADC input for the wanted channel,
-    // measured against the window anchor MIX.qfs (side +1: RF = qfs + IF;
-    // side -1 Aligned image windows: RF = qfs - IF, so the delta is negative
-    // there -- callers use its absolute value wherever the sign doesn't
-    // matter). The anchor is the LO's commutation harmonic the window rides:
-    // 2*LO on fundamental windows, h*2*LO on Aligned harmonic windows.
+    // The LO is the device's exact sigma-delta sine: realized within 0.005 Hz
+    // for every integer Hz up to the 15 MHz mixer ceiling (the bitstream
+    // Nyquist is higher -- 21 MHz -- but the pi-filter skirt begins before
+    // that), so there is no quantization math at all -- the browser-side
+    // "realized" LO is always the parking value itself.
     function mixDelta(hz) { return hz - MIX.qfs; }
     // workable window for the physical IF |delta|: away from DC boundary
     // junk, below the spectrum top (the firmware NCO places the demod
@@ -598,17 +639,13 @@
             dHigh: half - Math.min(10000, half * 0.06),
         };
     }
-    // Choose the PWM LO so the channel lands in the workable band: full
-    // staircase scan (LO = CLK/n, realized via mixPwmReal). The Auto mode is
-    // upper-sideband-only: RF = 2*LO + IF, IF inside [dLow..dHigh] -- the
+    // Choose the LO so the channel lands in the workable band. The Auto mode
+    // is upper-sideband-only: RF = 2*LO + IF, IF inside [dLow..dHigh] -- the
     // picture is always a direct, non-mirrored view (the Aligned mode may
     // additionally use mirrored image windows, see below). Park near the
     // window middle -> ~fs/2 tuning headroom in both directions; when the
     // tune leaves the window, a new LO is derived from the new window
     // frequency -- nothing else is kept.
-    // The PWM staircase is coarse (entry spacing 2*84e6/(n(n+1)) of RF, e.g.
-    // ~700 kHz per entry at LO 5.6 MHz), so some RF bands have no window at
-    // all; those are reported honestly as a coverage gap.
     // Returns 0 (no LO change), 1 (LO re-set), 2 (side flip -- image-window
     // entry/exit of the Aligned mode).
     function mixRetune(force) {
@@ -618,15 +655,13 @@
         // parked yet (force start derives it from the tune once, so the
         // Manual field has a sane value to work from).
         if (MIX.loMode === 'manual' && !(force && MIX.loReal <= 0)) return 0;
-        return mixAutoParkLadder(force, false);
+        return mixAutoParkExact(force, false);
     }
-    // Plain Auto ladder park (upper sideband only), also reused by the
-    // Aligned mode as a FALLBACK: when the fs/2 grid offers nothing better
-    // than a deep commutation harmonic (h >= 5: conversion -14 dB and
-    // worse) or no aligned window at all, a full-strength ladder window
-    // wins over the comb-free screen in those narrow slots; the status
-    // marks such windows "FB", so the returning harmonic comb is expected.
-    function mixAutoParkLadder(force, fb) {
+    // Plain Auto park (upper sideband only): LO follows the tune, the window
+    // is not tied to the fs grid. Only the Auto mode uses this now; Aligned
+    // always keeps its exact fs/2-grid LO, even in dead slivers (ALG GAP).
+    // ifvTarget: the IF the channel is parked at (undefined = window middle).
+    function mixAutoParkExact(force, fb, ifvTarget) {
         if (S.listenHz < MIX.minRfHz) return 0;
         const { dLow, dHigh } = mixBounds();
         const park = (dLow + dHigh) / 2;
@@ -637,161 +672,143 @@
             const d = mixDelta(S.listenHz);
             if (d >= dLow && d <= dHigh) return 0;
         }
-        let best = null, bestErr = Infinity;
-        // candidate for realizable period n: mid-band sent value
-        // s = floor(84e6/(n+0.5)) -- the firmware decode pc = floor(84e6/s)
-        // then always lands on n (the band edge value floor(84e6/n) can decode
-        // to n-1!), so the realized LO is exactly CLK/n and the channel
-        // offset is exact for every staircase entry
         // park target: mid-window while RF allows it; when RF is too low for
-        // a mid-window park the target clamps down to the LO floor
-        // (2*LO = 40 kHz stays under every tuned RF, so the low bands ride
-        // one parking whose window is fully valid RF>0 from its left edge)
-        const parkU = Math.min(park, S.listenHz - 2 * MIX_LO_FLOOR_HZ);
-        for (let n = 2; n <= 42000; n++) {          // LO floor 2 kHz
-            const s = Math.floor(84000000 / (n + 0.5));
-            const lo = mixPwmReal(s);
-            const d = S.listenHz - 2 * lo;
-            if (d < dLow || d > dHigh) continue;    // upper sideband only
-            const err = Math.abs(d - parkU) + (MIX.side > 0 ? 0 : 1e-3);
-            if (err < bestErr) { bestErr = err; best = s; }
-        }
-        if (best === null) return 0;                // blind RF: keep last LO
-        const rNew = mixPwmReal(best);
-        if (!force && rNew === MIX.loReal) return 0;
+        // the target the it clamps down to the LO floor (2*LO = 40 kHz stays
+        // under every tuned RF, so the low bands ride one parking whose
+        // window is fully valid RF>0 from its left edge)
+        const parkU = Math.min((ifvTarget !== undefined) ? ifvTarget : park,
+            S.listenHz - 2 * MIX_LO_FLOOR_HZ);
+        // the exact LO for that target (integer Hz, realized within 0.005 Hz):
+        // usable only inside [LO floor .. mixer ceiling] -- outside that
+        // the channel simply has no sine-LO window (GAP in the status)
+        const lo = Math.round((S.listenHz - parkU) / 2);
+        if (lo < MIX_LO_FLOOR_HZ || lo > MIX_LO_MAX_HZ) return 0;
+        if (!force && lo === MIX.loReal) return 0;
         const flip = (MIX.side !== 1) ? 2 : 1;
         MIX.side = 1;
-        MIX.alignH = 0;                             // not an aligned window
-        MIX.fb = fb;                                // false: Auto; true: Aligned fallback
-        MIX.loReal = rNew;                          // store the realized LO
-        MIX.loSent = best;                          // ... and the exact send value
-        MIX.qfs = 2 * rNew;                         // fundamental window anchor
+        MIX.fb = fb;                                // false: Auto; (Aligned no longer parks here)
+        MIX.gap = false;
+        MIX.loReal = lo;
+        MIX.loSent = lo;                            // the sine realizes it exactly
+        MIX.qfs = 2 * lo;                           // fundamental window anchor
         return flip;
     }
     // ---- Aligned mode: LO locked to the fs/2 grid ---------------------------
-    // LO = j*fs/2 is an exact PWM node whenever j divides D = 2*CLK/fs
-    // (168 @ fs 1000k, 112 @ fs 1500k, ...) because the timer period is then
-    // n = 2*CLK/(j*fs) = D/j, an integer. On such a node EVERY odd
-    // commutation harmonic h*2*LO = h*j*fs is an exact multiple of fs, so
-    // the LO feedthrough and all spurious mixing products alias onto the
-    // screen edges (0 / fs/2) instead of dumping a comb into the band, and
-    // station ghosts fold onto the same columns as the direct alias lens.
-    // The RX window then sits at RF = h*j*fs +- IF: the mixer hardware does
-    // its own harmonic mixing, the firmware just sees a plain PWM frequency
-    // and the ordinary IF tune -- nothing changes for it.
-    // Window search for the tuned RF: q = h*j with h in {1, 3, .., hMax};
-    // direct upper window (side +1, parity 0) or mirrored image window
-    // (side -1, parity 1 -- same look as the odd Nyquist zones). Fewest
-    // harmonics wins (conversion loss ~ 20*log10(h) dB), then the park
-    // error, then the direct view beats the mirrored one.
-    // If the best window still rides a deep harmonic (h >= 5: conversion
-    // -14 dB) or the band has no aligned window at all, the parking falls
-    // back to the plain Auto ladder (full conversion; the status marks
-    // such windows "FB", so the harmonic comb is expected there).
-    // Park target: window middle, clamped under the front-end LC low-pass
-    // (fc ~340 kHz) so the channel never sits in the filter skirt at
-    // fs 1500 kHz, whose windows reach 740 kHz.
-    function mixAlignedDivisors() {
-        const D = Math.round(168000000 / fsHz());
-        const cap = Math.floor(84000000 / fsHz());  // LO <= 42 MHz PWM limit
-        const divs = [];
-        for (let j = 1; j <= cap; j++) if (D % j === 0) divs.push(j);
-        return divs;
-    }
+    // LO = j*fs/2 is EXACT for every j (the sigma-delta sine knows no timer
+    // staircase), so the anchor grid has step fs with no holes and no
+    // commutation-period requirements: on every such node the LO feedthrough
+    // and all mixing products alias onto the screen edges (0 / fs/2) instead
+    // of dumping lines into the band, and station ghosts fold onto the same
+    // columns as the direct alias lens.
+    // The RX window sits at RF = 2*LO +- IF (the Polyakov pair converts on
+    // the 2nd LO harmonic, so the window anchor IS 2*LO = j*fs -- there is no
+    // separate harmonic budget to tune): direct upper window (side +1,
+    // parity 0) or mirrored image window (side -1, parity 1 -- same look as
+    // the odd Nyquist zones). PARK error first (the channel should stay under
+    // the front-end LC skirt, ~330 kHz), then the direct view beats the
+    // mirrored one. Dead slivers of the grid (the +-4 kHz DC notch at every
+    // anchor, the parking-margin gaps at half-anchors) keep the nearest grid
+    // node anyway: no off-grid windows, ever -- the status marks such slots
+    // "ALG GAP" because only the channel IF is unusable there.
     function mixRetuneAligned(force) {
-        if (S.listenHz < MIX.minRfHz) return 0;
         const { dLow, dHigh } = mixBounds();
         const park = Math.min((dLow + dHigh) / 2, 330000);
         let best = null;
         const better = (a, b) => {
-            if (a.h !== b.h) return a.h < b.h;
             const ea = Math.abs(a.ifv - park), eb = Math.abs(b.ifv - park);
             if (ea !== eb) return ea < eb;
             return a.side > b.side;
         };
-        for (const j of mixAlignedDivisors()) {
-            for (let h = 1; h <= MIX.hMax; h += 2) {
-                const qf = j * h * fsHz();          // RF anchor of this window
-                const up = S.listenHz - qf;         // direct window IF
-                if (up >= dLow && up <= dHigh) {
-                    const cand = { h: h, j: j, side: 1, ifv: up, qf: qf };
-                    if (!best || better(cand, best)) best = cand;
-                }
-                const im = qf - S.listenHz;         // mirrored window IF
-                if (im >= dLow && im <= dHigh) {
-                    const cand = { h: h, j: j, side: -1, ifv: im, qf: qf };
-                    if (!best || better(cand, best)) best = cand;
-                }
+        const jMax = Math.floor(2 * MIX_LO_MAX_HZ / fsHz()); // LO <= 15 MHz mixer ceiling
+        for (let j = 1; j <= jMax; j++) {
+            const qf = j * fsHz();              // window anchor = 2*LO = j*fs
+            const up = S.listenHz - qf;         // direct window IF
+            if (up >= dLow && up <= dHigh) {
+                const cand = { side: 1, ifv: up, qf: qf };
+                if (!best || better(cand, best)) best = cand;
+            }
+            const im = qf - S.listenHz;         // mirrored window IF
+            if (im >= dLow && im <= dHigh) {
+                const cand = { side: -1, ifv: im, qf: qf };
+                if (!best || better(cand, best)) best = cand;
             }
         }
-        // the grid has nothing better than a deep harmonic (h >= 5, global
-        // conversion loss >= 14 dB) or no aligned window at all -> a
-        // full-strength Auto ladder window wins, the comb returns there
-        if (best === null || best.h >= 5) return mixAutoParkLadder(force, true);
-        const lo = best.j * fsHz() / 2;             // exact grid node
-        const n = Math.round(84000000 / lo);        // = D/j, integer by design
-        const s = Math.floor(84000000 / (n + 0.5)); // decode lands on n exactly
+        // Every LO in this mode MUST be an exact fs/2 grid node (j*500 kHz @
+        // fs 1000k). RF inside a dead sliver (DC notch at an anchor, parking
+        // margin at a half-anchor) keeps the NEAREST grid window instead of
+        // going off-grid: the channel IF becomes unusable there (ALG GAP in
+        // the status), but the LO leak and all mixing products stay folded
+        // onto the screen edges, exactly like everywhere else on the grid.
+        if (best === null) {
+            let j = Math.round(S.listenHz / fsHz());
+            if (j < 1) j = 1;
+            if (j > jMax) j = jMax;
+            const qf = j * fsHz();
+            const side = S.listenHz >= qf ? 1 : -1;
+            if (!force && MIX.gap && side === MIX.side && qf === MIX.qfs) return 0;
+            const flip = (MIX.side !== side) ? 2 : 1;
+            MIX.side = side;
+            MIX.gap = true;                     // grid LO, dead channel IF
+            MIX.fb = false;                     // never an off-grid park
+            MIX.loReal = qf / 2;                // exact grid node
+            MIX.loSent = MIX.loReal;
+            MIX.qfs = qf;
+            return flip;
+        }
         // in-window (same anchor + same side) cruising keeps everything; a
-        // move to ANOTHER window of the same LO (e.g. h=1 -> h=3) must still
+        // move to the OTHER window of the grid (direct <-> mirrored) must
         // re-label the screen, the RF meaning of every column changes
         if (!force && best.side === MIX.side && best.qf === MIX.qfs) return 0;
         const flip = (MIX.side !== best.side) ? 2 : 1;
         MIX.side = best.side;
-        MIX.alignH = best.h;
-        MIX.fb = false;                             // a true aligned window again
-        MIX.loReal = lo;
-        MIX.loSent = s;
-        MIX.qfs = best.qf;                          // harmonic window anchor
+        MIX.fb = false;                         // a true aligned window again
+        MIX.gap = false;
+        MIX.loReal = best.qf / 2;               // exact grid node: qf = j*fs
+        MIX.loSent = MIX.loReal;
+        MIX.qfs = best.qf;                      // window anchor = 2*LO
         return flip;
     }
-    // User-typed LO (Manual mode): quantize to the nearest realizable PWM
-    // ladder node (LO = 84 MHz / integer period), store it exactly like the
-    // auto park does (loReal + the mid-band integer to send). Returns true
-    // when a valid LO ended up registered.
+    // User-typed LO (Manual mode): accepted as-is -- the sigma-delta sine
+    // realizes any integer Hz exactly, there is nothing to quantize. Clamped
+    // to [2 kHz .. 15 MHz]. Returns true when a valid LO ended up registered.
     function applyManualLo(txt) {
         if (!MIX.on) return false;
         const v = parseFloat(String(txt).replace(',', '.'));
         if (!(v > 0)) return false;
-        const want = Math.min(42000000, Math.max(2000, Math.round(v * 1e6)));
-        const n0 = Math.round(84000000 / want);
-        let bestN = Math.max(2, Math.min(42000, n0)), bestErr = Infinity;
-        for (let n = Math.max(2, n0 - 2); n <= Math.min(42000, n0 + 2); n++) {
-            const lo = mixPwmReal(Math.floor(84000000 / (n + 0.5)));
-            const err = Math.abs(lo - want);
-            if (err < bestErr) { bestErr = err; bestN = n; }
-        }
-        const s = Math.floor(84000000 / (bestN + 0.5));
-        const rNew = mixPwmReal(s);
+        const lo = Math.round(Math.min(MIX_LO_MAX_HZ, Math.max(2000, v * 1e6)));
         MIX.side = 1;
-        MIX.alignH = 0;                     // a Manual LO is never an aligned window
-        MIX.fb = false;                     // ... and never a fallback
-        MIX.loReal = rNew;
-        MIX.loSent = s;
-        MIX.qfs = 2 * rNew;                 // fundamental window anchor
+        MIX.fb = false;                     // a Manual LO is never a fallback
+        MIX.gap = false;
+        MIX.loReal = lo;
+        MIX.loSent = lo;
+        MIX.qfs = 2 * lo;                   // fundamental window anchor
         updateMixLabels();
         return true;
     }
-    // (re)start the PWM LO: firmware waveform 0 = square, fixed 50% duty.
-    // MIX.loSent is the mid-band integer whose decode realizes MIX.loReal
-    // exactly (rounding the realized value instead could cross into the
-    // neighboring period band, e.g. 129429.9 -> 129430 decodes as pc 648!).
+    // (re)start the sigma-delta sine LO on PB5 (CMD_SIGMA_DELTA_SINE): the
+    // firmware generates the whole ring on-device (seeded warm-up, ~20 ms for
+    // the 12 KB mixer ring) and starts playback, then replies
+    // PKT_SIGMA_DELTA_FREQ with the really programmed frequency (the SDR
+    // framer resyncs right through that reply when it arrives mid-stream, so
+    // no listener is needed). MIX.loSent is the integer Hz to request: the
+    // sine realizes it within 0.005 Hz, and MIX.loReal mirrors it.
     function mixLoStart() {
         if (!(MIX.loSent > 0 || MIX.loReal > 0)) return;    // nothing parked yet
-        const f = Math.round(Math.max(1, Math.min(42000000, MIX.loSent || MIX.loReal)));
-        const payload = new Uint8Array(7);
-        payload[0] = MIX.loPinIdx;
-        payload[1] = 0;                        // square 50%
-        payload[2] = f & 0xFF;
-        payload[3] = (f >> 8) & 0xFF;
-        payload[4] = (f >> 16) & 0xFF;
-        payload[5] = (f >>> 24) & 0xFF;
-        payload[6] = 50;
-        microTester.sendCommand(CMD_SIG_START, payload);
+        const f = Math.round(Math.max(2000, Math.min(MIX_LO_MAX_HZ, MIX.loSent || MIX.loReal)));
+        MIX.loReal = f;
+        MIX.loSent = f;
+        const payload = new Uint8Array(5);
+        payload[0] = 0;                        // pin ignored: the lane is hardwired to PB5
+        payload[1] = f & 0xFF;
+        payload[2] = (f >> 8) & 0xFF;
+        payload[3] = (f >> 16) & 0xFF;
+        payload[4] = (f >>> 24) & 0xFF;
+        microTester.sendCommand(CMD_SIGMA_DELTA_SINE, payload);
         MIX.loOwned = true;
         updateMixLabels();
     }
     function mixLoStop() {
-        microTester.sendCommand(CMD_SIG_STOP);
+        microTester.sendCommand(CMD_SIGMA_DELTA_STOP);
         MIX.loOwned = false;
     }
     // firmware-safe pseudo "listen" frequency: positive physical IF, clamped
@@ -880,52 +897,14 @@
     };
     const OUT = { buf: null, len: 0, rms: 0, peak: 0, prevIn: 0, prevOut: 0 };
 
-    let fftTwC = null, fftTwS = null, fftRev = null;
+    // The FFT itself lives in js/dsp.js (shared with the oscilloscope
+    // spectrum analyzer); the tables are built once per DSP block size.
+    let fftTables = null;
     function buildFftTables(N) {
-        const TWO_PI = Math.PI * 2;
-        fftTwC = new Float32Array(N / 2);
-        fftTwS = new Float32Array(N / 2);
-        for (let k = 0; k < N / 2; k++) {
-            fftTwC[k] = Math.cos(TWO_PI * k / N);
-            fftTwS[k] = Math.sin(TWO_PI * k / N);
-        }
-        fftRev = new Uint16Array(N);
-        for (let i = 0; i < N; i++) {
-            let r = 0;
-            for (let b = 1; b < N; b <<= 1) { r <<= 1; if (i & b) r |= 1; }
-            fftRev[i] = r;
-        }
+        fftTables = MTDsp.buildFftTables(N);
     }
-
     function fftInPlace(re, im, N, inverse) {
-        for (let i = 0; i < N; i++) {
-            const j = fftRev[i];
-            if (i < j) {
-                let t = re[i]; re[i] = re[j]; re[j] = t;
-                t = im[i]; im[i] = im[j]; im[j] = t;
-            }
-        }
-        for (let len = 2; len <= N; len <<= 1) {
-            const half = len >> 1, step = N / len;
-            const sgn = inverse ? -1 : 1; // DFT convention: forward twiddle e^{-j}, inverse e^{+j}
-            for (let i = 0; i < N; i += len) {
-                for (let j = 0; j < half; j++) {
-                    const wi = j * step;
-                    const c = fftTwC[wi];
-                    const s = fftTwS[wi] * sgn;
-                    const a = i + j, b = a + half;
-                    const xr = re[b], xi = im[b];
-                    const tr = xr * c + xi * s;   // (x)·e^{-jθ}: Re
-                    const ti = xi * c - xr * s;   // Im
-                    re[b] = re[a] - tr; im[b] = im[a] - ti;
-                    re[a] += tr; im[a] += ti;
-                }
-            }
-        }
-        if (inverse) {
-            const g = 1 / N;
-            for (let i = 0; i < N; i++) { re[i] *= g; im[i] *= g; }
-        }
+        MTDsp.fftInPlace(re, im, N, fftTables, inverse);
     }
 
     function initDsp() {
@@ -947,7 +926,7 @@
         OUT.peak = 0; OUT.prevIn = 0; OUT.prevOut = 0;
         buildFftTables(N);
         if (workletNode) workletNode.port.postMessage({ t: 'rate', v: DSP.fsAud });
-        else if (sprocNode) { SP.base = DSP.fsAud / audioCtx.sampleRate; SP.step = SP.base; }
+        else if (sprocNode) { SP.base = DSP.fsAud / audioCtx.sampleRate; SP.rate = SP.base; SP.step = SP.base; }
     }
 
     // raw payload -> input ring. Fixed-width float scale (~+-1) keeps AGC,
@@ -955,10 +934,18 @@
     function onAudioSamples(payload, meta) {
         if (!MIX.on) S.parity = meta & 1;   // mixer keeps its browser-side parity
         const twelve = !!(meta & 2);
+        const packed12 = twelve && !!(meta & 4);   // int8 wire format from 12-bit ADC
         S.effectiveBw = S.bwHz;
         if (!DSP.reA) return;
         const m = DSP.ring.length - 1;
-        if (twelve) {
+        if (packed12) {
+            // firmware packs int16/2048 samples into int8 with >>4; expand
+            for (let i = 0; i < payload.length; i++) {
+                const v = (payload[i] << 24) >> 24;    // sign-extend int8
+                DSP.ring[DSP.wr & m] = (v * 16) / 2048;
+                DSP.wr++;
+            }
+        } else if (twelve) {
             // firmware sends little-endian int16, +-2047 -> float/2048
             for (let i = 0; i + 1 < payload.length; i += 2) {
                 let v = payload[i] | (payload[i + 1] << 8);
@@ -1161,9 +1148,10 @@
 
     // ---------------------------------------------------- audio output
     let audioCtx = null, workletNode = null, sprocNode = null;
+    let audioRate = 1;                  // worklet playback-rate correction (1 = nominal)
     // ScriptProcessor fallback state (needed on file:// pages where Chrome
     // refuses to load blob-URL AudioWorklet module scripts)
-    const SP = { ring: null, wr: 0, rd: 0, p: 0, step: 0, base: 0, vol: 0.7, prerolled: false, target: 4096, meter: 0, meterN: 0 };
+    const SP = { ring: null, wr: 0, rd: 0, p: 0, step: 0, base: 0, rate: 0, vol: 0.7, prerolled: false, target: 4096, meter: 0, meterN: 0 };
     const WORKLET_SRC = `
     class SdrOutProcessor extends AudioWorkletProcessor {
       constructor() {
@@ -1173,12 +1161,13 @@
         this.p = 0;
         this.base = 31250 / sampleRate;   // nominal read step
         this.step = this.base;
+        this.rate = this.base;
         this.vol = 0.7;
         // Pre-roll: accumulate a buffer before playback starts. Without it the
         // read pointer (rd) instantly catches the write pointer (wr) because
         // production and consumption rates are identical -> constant silence.
         this.prerolled = false;
-        this.target = 2048;               // ~65 ms of headroom @31.25 kS/s
+        this.target = 6144;               // ~196 ms: absorbs bursts of late USB packets
         this.meter = 0; this.meterN = 0;
         this.port.onmessage = (e) => {
           const d = e.data;
@@ -1196,10 +1185,13 @@
           if (lvl < this.target) { out.fill(0); return true; }  // wait for buffer
           this.prerolled = true;
         }
-        // Async pacing: nudge the read rate +-0.15% so the buffer settles
-        // near the target and absorbs USB/DSP arrival jitter.
+        // Async pacing: the MCU at fs=1 MHz / 12-bit can deliver slightly
+        // under 31250 samples/s (DDC barely keeps up). +-0.15% was too slow
+        // to follow, so the ring emptied periodically -> re-buffer silence.
+        // Allow +-8% with smoothing (~0.2 s) to track the real input rate.
         const err = Math.max(-1, Math.min(1, (lvl - this.target) / this.target));
-        this.step = this.base * (1 + 0.0015 * err);
+        this.rate += (this.base * (1 + 0.08 * err) - this.rate) * 0.02;
+        this.step = this.rate;
         let rms = 0;
         let hardUnderrun = false;
         for (let i = 0; i < out.length; i++) {
@@ -1216,7 +1208,7 @@
         if (hardUnderrun) this.prerolled = false; // re-buffer only after empty drain
         this.meter += rms; this.meterN += out.length;
         if (this.meterN > 2048) {
-          this.port.postMessage({ t: 'm', v: Math.sqrt(this.meter / this.meterN + 1e-12) });
+          this.port.postMessage({ t: 'm', v: Math.sqrt(this.meter / this.meterN + 1e-12), r: this.rate / this.base });
           this.meter = 0; this.meterN = 0;
         }
         return true;
@@ -1247,8 +1239,10 @@
             if (lvl < SP.target) { out.fill(0); return; }
             SP.prerolled = true;
         }
+        // Same wider pacing range as the worklet (see above).
         const err = Math.max(-1, Math.min(1, (lvl - SP.target) / SP.target));
-        SP.step = SP.base * (1 + 0.0015 * err);
+        SP.rate += (SP.base * (1 + 0.08 * err) - SP.rate) * 0.05;
+        SP.step = SP.rate;
         let rms = 0;
         let hard = false;
         for (let i = 0; i < out.length; i++) {
@@ -1274,27 +1268,52 @@
     async function ensureAudio() {
         if (audioCtx) return;
         audioCtx = new AudioContext({ latencyHint: 'interactive' });
-        try {
-            const url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' }));
-            await audioCtx.audioWorklet.addModule(url);
-            URL.revokeObjectURL(url);
-            workletNode = new AudioWorkletNode(audioCtx, 'sdr-out', {
-                numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1]
-            });
-            workletNode.connect(audioCtx.destination);
-            workletNode.port.postMessage({ t: 'v', v: S.volume });
-            workletNode.port.postMessage({ t: 'rate', v: DSP.fsAud || (fsHz() / 32) });
-            workletNode.port.onmessage = (e) => { if (e.data.t === 'm') meterTick(e.data.v); };
-        } catch (e) {
-            // Chrome blocks module loads from file:// -> degrade gracefully
-            console.warn('[SDR] AudioWorklet unavailable, using ScriptProcessor fallback:', e && e.name);
-            workletNode = null;
-            sprocNode = audioCtx.createScriptProcessor(2048, 0, 1);
+        // file:// blocks blob: worklet modules in Chrome; a data: URL often
+        // still works, so try both before falling back to the main-thread
+        // ScriptProcessor (which is the source of the "half a second on /
+        // half a second off" audio when opening the page as a local file).
+        const blobUrl = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'text/javascript' }));
+        const candidates = [blobUrl];
+        try { candidates.push('data:application/javascript;base64,' + btoa(WORKLET_SRC)); } catch (e) { }
+        let loaded = false;
+        for (const url of candidates) {
+            try {
+                await audioCtx.audioWorklet.addModule(url);
+                loaded = true;
+                break;
+            } catch (e) {
+                console.warn('[SDR] AudioWorklet module load failed:', url.slice(0, 24), e && e.name);
+            }
+        }
+        URL.revokeObjectURL(blobUrl);
+        if (loaded) {
+            try {
+                workletNode = new AudioWorkletNode(audioCtx, 'sdr-out', {
+                    numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1]
+                });
+                workletNode.connect(audioCtx.destination);
+                workletNode.port.postMessage({ t: 'v', v: S.volume });
+                workletNode.port.postMessage({ t: 'rate', v: DSP.fsAud || (fsHz() / 32) });
+                workletNode.port.onmessage = (e) => {
+                    if (e.data.t === 'm') {
+                        if (isFinite(e.data.r)) audioRate = e.data.r;
+                        meterTick(e.data.v);
+                    }
+                };
+            } catch (e) {
+                console.warn('[SDR] AudioWorklet node failed:', e && e.name);
+                workletNode = null;
+            }
+        }
+        if (!workletNode) {
+            console.warn('[SDR] AudioWorklet unavailable, using ScriptProcessor fallback');
+            sprocNode = audioCtx.createScriptProcessor(1024, 0, 1);
             sprocNode.onaudioprocess = (ev) => sprocFill(ev.outputBuffer.getChannelData(0));
             sprocNode.connect(audioCtx.destination);
             SP.ring = new Float32Array(32768);
             SP.wr = 0; SP.rd = 0; SP.p = 0;
             SP.base = DSP.fsAud / audioCtx.sampleRate;
+            SP.rate = SP.base;
             SP.step = SP.base;
             SP.vol = S.volume;
             SP.target = 4096;           // bigger headroom than the worklet (~131 ms)
@@ -1336,7 +1355,7 @@
         const el = document.getElementById('sdrStatus');
         if (!el) return;
         if (!S.running) { el.textContent = 'Stop'; return; }
-        const sink = workletNode ? 'AW' : (sprocNode ? 'SP' : '--');
+        const sink = workletNode ? 'AW' : (sprocNode ? 'SP (file://? use localhost!)' : '--');
         const half = fsHz() / 2;
         let win;
         if (MIX.on) {
@@ -1346,22 +1365,19 @@
             const base = mixWinBase();        // screen-ascending window left edge
             let head = 'MIX';
             if (MIX.loMode === 'aligned') {
-                // FB: plain ladder fallback window (the aligned grid had
-                // nothing better than a deep harmonic there); otherwise
-                // show the commutation harmonic + its conversion loss
-                // (the window itself sits at h*fs, mirrored view marked MIR)
-                head = MIX.fb ? 'ALG FB'
-                    : MIX.alignH > 1
-                        ? `ALG h${MIX.alignH} -${(Math.round(200 * Math.log10(MIX.alignH)) / 10).toFixed(1)}dB ${MIX.side > 0 ? 'DIR' : 'MIR'}`
-                        : `ALG ${MIX.side > 0 ? 'DIR' : 'MIR'}`;
+                // Every Aligned window uses an exact fs/2-grid LO. In the
+                // narrow dead slivers the channel IF is unusable (ALG GAP),
+                // but the LO products still fold onto the screen edges.
+                head = MIX.gap ? 'ALG GAP'
+                    : `ALG ${MIX.side > 0 ? 'DIR' : 'MIR'}`;
             }
-            win = `${gap}${head} ${(base / 1e6).toFixed(3)}–${((base + half) / 1e6).toFixed(3)}M · LO ${(MIX.loReal / 1e6).toFixed(4)}M ${MIX_PINS[MIX.loPinIdx]}`;
+            win = `${gap}${head} ${(base / 1e6).toFixed(3)}–${((base + half) / 1e6).toFixed(3)}M · LO ${(MIX.loReal / 1e6).toFixed(4)}M PB5`;
         } else {
             const z0 = Math.floor(S.listenHz / half) * half;
             win = `win ${(z0 / 1e6).toFixed(1)}–${((z0 + half) / 1e6).toFixed(1)}M ${S.parity ? 'MIR' : 'DIR'}`;
         }
         el.textContent =
-            `fs ${S.fsKHz} kHz · ADC ${S.adcBits}b · water ${stats.wf} · audio pkt ${stats.aud} ${sink} · ${win} · gaps ${stats.gaps}`;
+            `fs ${S.fsKHz} kHz · ADC ${S.adcBits}b · water ${stats.wf}@${S.wfFps}fps · audio pkt ${stats.aud} ${sink} rate ${audioRate.toFixed(3)} · ${win} · gaps ${stats.gaps}`;
     }, 1000);
 
     // ---------------------------------------------------- WebUSB control
@@ -1385,6 +1401,13 @@
             const ok = await microTester.connect();
             if (!ok || !microTester.device) { alert('Connect device first!'); return; }
         }
+        // The oscilloscope and the SDR share ADC1 / DMA2_Stream0 / TIM2 and
+        // the 48 KB RAM pool - they can never run together. The firmware
+        // stops the scope when the SDR starts; stopping it here as well keeps
+        // the scope panel from showing a dead capture as running.
+        if (window.oscState && window.oscState.running && typeof window.stopOsc === 'function') {
+            window.stopOsc();
+        }
         const fsSel = document.getElementById('cfgSdrFs');
         const fpsSel = document.getElementById('cfgSdrFps');
         const pinSel = document.getElementById('cfgSdrPin');
@@ -1393,6 +1416,10 @@
         if (fpsSel) S.wfFps = parseInt(fpsSel.value, 10) || 10;
         if (pinSel) S.pinIdx = parseInt(pinSel.value, 10) || 0;
         if (bitsSel) S.adcBits = parseInt(bitsSel.value, 10) === 12 ? 12 : 8;
+        // 12-bit at fs 1000k saturates the F401 (measured ddc 750 + usb 179 +
+        // wf 74 ~= 1003 ms/s). Cap the on-MCU waterfall FFT rate AFTER the
+        // bits selector is read, so the DDC keeps up with the ADC.
+        if (S.adcBits === 12 && S.fsKHz >= 1000) S.wfFps = Math.min(S.wfFps, 3);
         persist();
         stats.wf = 0; stats.aud = 0; stats.gaps = 0;
         stats.wfSeq = null; stats.audSeq = null;
@@ -1407,9 +1434,10 @@
         }
         resetWaterfall();
         initDsp();
-        // NOTE: sdr_rx_start wipes the stored tune and stops pwm_gen (capture
-        // mux discipline), so the sequence must be: SDR first, then the LO,
-        // then the tune with the mixer pseudo frequency.
+        // NOTE: sdr_rx_start stops every other lane (pwm_gen, the sigma-delta
+        // DAC included -- capture mux discipline), so the sequence must be:
+        // SDR first, then the sigma-delta sine LO, then the tune with the
+        // mixer pseudo frequency.
         await microTester.sendCommand(CMD_SDR_START, startPayload());
         S.running = true;
         if (MIX.on) mixLoStart();
@@ -1625,30 +1653,25 @@
 
         // ---- Polyakov external-mixer selector ------------------------------
         const mixSel = document.getElementById('sdrMixMode');
-        const mixPinSel = document.getElementById('sdrMixLoPin');
-        const mixField = document.getElementById('sdrMixLoField');
         const mixModeSel = document.getElementById('sdrMixLoMode');
         const mixLoInp = document.getElementById('sdrMixLoMhz');
         const mixModeField = document.getElementById('sdrMixModeField');
         const mixManualField = document.getElementById('sdrMixManualField');
-        const mixHField = document.getElementById('sdrMixHField');
-        const mixHMaxSel = document.getElementById('sdrMixHMax');
-        // (re)drive the LO after a mode/harmonic change while the SDR runs:
-        // park by the new rules, restart the PWM LO, retune the NCO to the
-        // physical IF. Returns the mixRetune() flip code (0 = nothing moved).
+        const mixField = document.getElementById('sdrMixLoField');
+        // (re)drive the LO after a mode change while the SDR runs:
+        // park by the new rules, restart the sigma-delta sine LO, retune the
+        // NCO to the physical IF. Called after mixRetune() reported a move
+        // (0 = nothing moved; the caller checks that).
         function mixRedrive() {
             mixLoStart();
             S.parity = foldParity(S.listenHz);
             microTester.sendCommand(CMD_SDR_TUNE, tunePayload(mixPseudo()));
         }
         function applyMixUi() {
-            if (mixPinSel) mixPinSel.value = String(MIX.loPinIdx);
             if (mixField) mixField.style.display = MIX.on ? '' : 'none';
             if (mixModeField) mixModeField.style.display = MIX.on ? '' : 'none';
-            if (mixHField) mixHField.style.display = (MIX.on && MIX.loMode === 'aligned') ? '' : 'none';
             if (mixManualField) mixManualField.style.display = (MIX.on && MIX.loMode === 'manual') ? '' : 'none';
             if (mixModeSel) mixModeSel.value = MIX.loMode;
-            if (mixHMaxSel) mixHMaxSel.value = String(MIX.hMax);
             if (mixLoInp) mixLoInp.value = MIX.loReal > 0 ? (MIX.loReal / 1e6).toFixed(5) : '';
             updateMixLabels();
         }
@@ -1670,24 +1693,13 @@
                 }
             });
         }
-        if (mixHMaxSel) {
-            mixHMaxSel.addEventListener('change', () => {
-                MIX.hMax = parseInt(mixHMaxSel.value, 10) || 5;
-                persist();
-                if (S.running && MIX.on && MIX.loMode === 'aligned') {
-                    // a wider harmonic range can cover a radio that was a gap
-                    const r = mixRetune(true);
-                    if (r) { mixRedrive(); resetWaterfall(); drawWfOverlay(); }
-                }
-            });
-        }
         if (mixLoInp) {
             mixLoInp.addEventListener('change', () => {
                 if (!MIX.on || MIX.loMode !== 'manual') { applyMixUi(); return; }
                 const ok = applyManualLo(mixLoInp.value);
-                applyMixUi();                           // shows the quantized node
+                applyMixUi();                           // shows the accepted value
                 if (ok && S.running) {
-                    mixLoStart();                       // PWM at the new LO
+                    mixLoStart();                       // sine LO at the new value
                     S.parity = foldParity(S.listenHz);
                     // the NCO now tunes the residual offset for the new LO
                     microTester.sendCommand(CMD_SDR_TUNE, tunePayload(mixPseudo()));
@@ -1718,13 +1730,6 @@
                     drawWfOverlay();               // passband + bracket relabel
                     scheduleDraw();                // ruler follows at ~30 fps
                 }
-            });
-        }
-        if (mixPinSel) {
-            mixPinSel.addEventListener('change', () => {
-                MIX.loPinIdx = parseInt(mixPinSel.value, 10) || 0;
-                persist();
-                if (S.running && MIX.on && MIX.loOwned) mixLoStart();
             });
         }
         applyMixUi();

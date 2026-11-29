@@ -1,6 +1,7 @@
 #include "adc_sampler.h"
 #include "shared_mem.h"
 #include "sigma_delta_dac.h"
+#include "sdr_rx.h"
 
 // 24000 bytes shared DMA buffer (part of 48 KB pool). 
 // For Voltmeter: 12000 uint16_t. For Oscilloscope: 24000 uint8_t or 12000 uint16_t.
@@ -18,6 +19,10 @@ static bool    isMultiCh  = false;
 static volatile bool isRunning = false;
 static AdcConfig currentConfig;
 static uint32_t lastDmaIndex = 0;
+
+// State shared between adc_sampler_capture_arm/go/wait (split burst capture)
+static uint16_t s_burstCount = 0;
+static uint32_t s_burstRateKHz = 0;
 
 // Osc State
 static enum {
@@ -107,6 +112,13 @@ static inline void set_channel_bias(uint8_t pinIndex, bool enable) {
 #endif
 
 void adc_sampler_start(AdcConfig config) {
+    // EXCLUSIVITY: the SDR receiver owns the very same hardware (ADC1 +
+    // DMA2_Stream0 + TIM2 TRGO) and overlays the same 48 KB shared memory
+    // pool (its capture ring sits on top of the DMA/frame buffers). The two
+    // modes therefore can never run together - starting the sampler stops
+    // the SDR (and sdr_rx_start() stops the sampler the other way round).
+    sdr_rx_stop();
+
     if (config.isOscilloscope) {
         sigma_delta_dac_on_osc_start();
     }
@@ -342,8 +354,11 @@ uint8_t adc_sampler_get_session_id() {
     return currentConfig.sessionId;
 }
 
-void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift) {
+void adc_sampler_capture_arm(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift) {
     #if defined(ARDUINO_ARCH_STM32)
+    // Same exclusivity as in adc_sampler_start(): a burst reconfigures
+    // ADC1/DMA2_Stream0/TIM2, so the SDR must not be running.
+    sdr_rx_stop();
     adc_sampler_stop();
     
     int pin = mapPin(pinIndex);
@@ -366,13 +381,12 @@ void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t coun
     // the averaging of repeated captures cancels fractional-period artifacts
     // instead of repeating the same alignment error (all bursts at CNT=0).
     TIM2->EGR = TIM_EGR_UG;   // reload ARR first (UG reinitializes CNT to 0)
-    TIM2->CNT = phaseShift % (arr + 1); // phase offset survives until CEN
     TIM2->CR2 = (2 << 4); // TRGO on Update
     
     DMA2_Stream0->CR &= ~DMA_SxCR_EN;
     while (DMA2_Stream0->CR & DMA_SxCR_EN);
     
-    DMA2->LIFCR = 0x3D;
+    DMA2->LIFCR = 0x3F; // clear ALL stream-0/1 flags (incl. DMEIF0)
     DMA2_Stream0->PAR = (uint32_t)&(ADC1->DR);
     DMA2_Stream0->M0AR = (uint32_t)outBuf;
     DMA2_Stream0->NDTR = count;
@@ -396,23 +410,37 @@ void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t coun
     
     DMA2_Stream0->CR |= DMA_SxCR_EN;
 
+    // TIM2 stays STOPPED here: adc_sampler_capture_go() starts the grid, so a
+    // split-path caller can place its own excitation between arm() and go().
+    s_burstCount = count;
+    s_burstRateKHz = rateKHz;
+    TIM2->CNT = phaseShift % (arr + 1); // phase offset survives until CEN
+    #endif
+}
+
+void adc_sampler_capture_go() {
+    #if defined(ARDUINO_ARCH_STM32)
     // Hardware Phase-Lock Synchronizer:
-    // If Sigma-Delta DAC is pre-loaded for sync, start it at t=0 simultaneously with TIM2
+    // If Sigma-Delta DAC is pre-loaded for sync, start it at t=0 simultaneously
+    // with TIM2. Kept right before CEN so the contiguous capture_burst() keeps
+    // its exact original behaviour and a split-path caller stays phase-true.
     if (sigma_delta_dac_is_sync_ready()) {
         sigma_delta_dac_trigger_sync();
     } else if ((RCC->APB2ENR & RCC_APB2ENR_TIM1EN) && (TIM1->CR1 & TIM_CR1_CEN)) {
         TIM1->CNT = 0;
         TIM1->EGR = TIM_EGR_UG;
     }
-
-    TIM2->CNT = 0;
     TIM2->CR1 |= TIM_CR1_CEN;
+    #endif
+}
 
+void adc_sampler_capture_wait() {
+    #if defined(ARDUINO_ARCH_STM32)
     // Wait for the full capture. The window can outlast a fixed loop count by far:
     // at low sample rates (e.g. 100 Hz -> 1.6 kHz, 64 samples) the DMA takes ~40 ms,
     // so a 50000-iteration spin (~3-5 ms) bailed out early and leave most of the
     // output buffer stale, corrupting the measurement. Time the wait by window length.
-    uint32_t windowUs = ((uint32_t)count * 1000000UL) / (rateKHz * 1000UL);
+    uint32_t windowUs = ((uint32_t)s_burstCount * 1000000UL) / (s_burstRateKHz * 1000UL);
     uint32_t deadline = micros() + windowUs + 5000UL; // +5 ms hang guard
     while (!(DMA2->LISR & DMA_LISR_TCIF0) && (int32_t)(micros() - deadline) < 0);
 
@@ -421,6 +449,12 @@ void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t coun
     while (DMA2_Stream0->CR & DMA_SxCR_EN);
     ADC1->CR2 = 0; // Disable ADC DMA bit so normal analogRead works cleanly
     #endif
+}
+
+void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift) {
+    adc_sampler_capture_arm(pinIndex, outBuf, count, rateKHz, phaseShift);
+    adc_sampler_capture_go();
+    adc_sampler_capture_wait();
 }
 
 uint8_t adc_sampler_get_channel_mask() {
@@ -615,30 +649,42 @@ bool adc_osc_process_frame(uint8_t** outPtr, uint16_t* outLen) {
 
     if (oscState == STATE_WAIT_POST_TRIGGER) {
         uint32_t req = currentConfig.reqSamples;
+        // Bucket count = the number of min/max pairs in a decimated frame.
+        // The host can lower it to trade the frame size (USB traffic, browser
+        // work) against the number of points drawn; 0 = the default 800.
+        uint32_t buckets = currentConfig.oscBuckets ? currentConfig.oscBuckets : 800;
+        if (buckets < 16) buckets = 16;
+        if (buckets > 800) buckets = 800;
         // Safety clamp: total output must fit oscFrameBuf (MAX_FRAME_SIZE bytes).
-        // Frame units = uint16 in 12-bit, uint8 in 8-bit. Decimated path writes 1600 units per channel.
+        // Frame units = uint16 in 12-bit, uint8 in 8-bit.
         {
             uint32_t bytesPerUnit = currentConfig.bitness12 ? 2 : 1;
-            uint32_t decimatedUnitsPerCh = 1600;
             uint32_t maxDecimatedUnits = (MAX_FRAME_SIZE / bytesPerUnit) / bufElemsPerFrame;
-            if (req > 800 && decimatedUnitsPerCh > maxDecimatedUnits) {
-                req = 800; // fall into non-decimated path, clamp next
-            }
+            if (2 * buckets > maxDecimatedUnits) buckets = maxDecimatedUnits / 2;
+            if (buckets < 1) buckets = 1;
             uint32_t maxReq = (MAX_FRAME_SIZE / bytesPerUnit) / bufElemsPerFrame;
             if (req > maxReq) req = maxReq;
         }
         // In multi mode req = samples PER CHANNEL; total raw elements needed = req * multiChCount
         uint32_t reqRawElems = req * bufElemsPerFrame;
 
-        // Wait until enough samples post-trigger
+        // Single trigger: keep a short baseline BEFORE the signal appears so
+        // the left part of the frame shows the idle level, then the trigger
+        // point (first edge) and the rest of the signal. Auto/Normal keep the
+        // classic centred window (half before, half after the trigger).
+        const bool singleShot = (currentConfig.trigMode == 2);
+        const uint32_t preRaw = singleShot ? (reqRawElems / 4) : (reqRawElems / 2);
+        const uint32_t needRaw = singleShot ? (reqRawElems - preRaw) : (reqRawElems / 2);
+
+        // Wait until enough samples after the trigger
         uint32_t dist = (currentDmaIndex >= oscTriggerIndex) ?
                         (currentDmaIndex - oscTriggerIndex) :
                         (bufSize - oscTriggerIndex + currentDmaIndex);
 
-        if (dist >= reqRawElems / 2) {
-            uint32_t startIdx = (oscTriggerIndex >= (reqRawElems / 2)) ?
-                                (oscTriggerIndex - reqRawElems / 2) :
-                                (bufSize - (reqRawElems / 2 - oscTriggerIndex));
+        if (dist >= needRaw) {
+            uint32_t startIdx = (oscTriggerIndex >= preRaw) ?
+                                (oscTriggerIndex - preRaw) :
+                                (bufSize - (preRaw - oscTriggerIndex));
             // Align startIdx to frame boundary
             startIdx = (startIdx / bufElemsPerFrame) * bufElemsPerFrame;
 
@@ -652,11 +698,11 @@ bool adc_osc_process_frame(uint8_t** outPtr, uint16_t* outLen) {
 
             for (uint8_t ci = 0; ci < bufElemsPerFrame; ci++) {
                 uint32_t chUnits = 0;  // units written for this channel
-                if (req > 800) {
-                    uint32_t step = req / 800;
+                if (req > buckets) {
+                    uint32_t step = req / buckets;
                     if (step < 1) step = 1;
                     if (over > 0) {
-                        for (int i = 0; i < 800; i++) {
+                        for (uint32_t i = 0; i < buckets; i++) {
                             uint32_t baseRaw = (startIdx + (uint32_t)(i * step) * bufElemsPerFrame + ci) % bufSize;
                             uint32_t sum = 0;
                             uint32_t count = (step > 64) ? 64 : step;
@@ -669,7 +715,7 @@ bool adc_osc_process_frame(uint8_t** outPtr, uint16_t* outLen) {
                             else { outBuf8[outUnits + i * 2] = (uint8_t)avgV; outBuf8[outUnits + i * 2 + 1] = (uint8_t)avgV; }
                         }
                     } else {
-                        for (int i = 0; i < 800; i++) {
+                        for (uint32_t i = 0; i < buckets; i++) {
                             uint32_t baseRaw = (startIdx + (uint32_t)(i * step) * bufElemsPerFrame + ci) % bufSize;
                             uint16_t minV = currentConfig.bitness12 ? adcDmaBuf16[baseRaw] : adcDmaBuf8[baseRaw];
                             uint16_t maxV = minV;
@@ -686,7 +732,7 @@ bool adc_osc_process_frame(uint8_t** outPtr, uint16_t* outLen) {
                             else { outBuf8[outUnits + i * 2] = (uint8_t)minV; outBuf8[outUnits + i * 2 + 1] = (uint8_t)maxV; }
                         }
                     }
-                    chUnits = 1600; // 800 pairs min/max
+                    chUnits = 2 * buckets; // min/max pairs
                 } else {
                     if (over > 0) {
                         uint32_t winSize = 1 << (over * 2);

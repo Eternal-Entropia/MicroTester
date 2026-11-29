@@ -128,6 +128,32 @@ document.addEventListener('DOMContentLoaded', () => {
         return Math.round(val * mult);
     }
 
+    // PA8 meander comes from HardwareTimer::setOverflow(f, HERTZ_FORMAT).
+    // STM32duino core (2.10.x) computes with integer math:
+    //   period = floor(84e6 / f)
+    //   presc  = floor(period / 65536) + 1
+    //   ticks  = floor(period / presc)        // ARR = ticks - 1
+    //   f_hw   = 84e6 / (ticks * presc)
+    // Snap PWM-mode requests to f_hw: then the frequency stored for cal/DUT
+    // points is the one PA8 really generates, instead of a round number that
+    // the timer cannot produce (e.g. 990 kHz -> 988235 Hz).
+    function snapPwmFreq(f) {
+        if (!isFinite(f) || f <= 0) return f;
+        f = Math.min(42000000, Math.max(1, Math.round(f)));
+        const period = Math.floor(84000000 / f);
+        let best = f, bestErr = Infinity;
+        // Neighbouring ARR values bracket the request; pick the closer one
+        // (floor alone would always jump to the higher frequency).
+        for (let p = Math.max(2, period - 1); p <= period + 1; p++) {
+            const presc = Math.floor(p / 65536) + 1;
+            const ticks = Math.max(1, Math.floor(p / presc));
+            const hw = Math.round(84000000 / (ticks * presc));
+            const err = Math.abs(hw - f);
+            if (err < bestErr) { bestErr = err; best = hw; }
+        }
+        return Math.max(1, Math.min(42000000, best));
+    }
+
     function buildUniversalCalPoints(mode, n) {
         const m = normalizeMode(mode);
         const pts = [];
@@ -342,6 +368,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function requestPoint(freq, mode, timeoutMs) {
         if (pendingResolve) return Promise.reject(new Error('busy'));
+        // Direct / Diode use PA8: send a frequency the timer can really make.
+        // The firmware echoes the same value in PKT_FR_DATA, so calibration
+        // and DUT points are keyed by this hardware frequency automatically.
+        const nm = normalizeMode(mode);
+        if (freq > 0 && (nm === FR_MODE_DIRECT || nm === FR_MODE_DIODE)) {
+            freq = snapPwmFreq(freq);
+        }
         if (!timeoutMs) {
             const overCount = Math.max(1, (state.oversample !== undefined) ? state.oversample : 16);
             const scale = Math.max(1, overCount / 16);
@@ -999,34 +1032,61 @@ document.addEventListener('DOMContentLoaded', () => {
             ctx.stroke();
 
             let tipText;
-            const pv = (hoverPoint.phaseUnwrapped !== undefined && isFinite(hoverPoint.phaseUnwrapped)) ? hoverPoint.phaseUnwrapped :
-                ((hoverPoint.phase !== undefined && hoverPoint.phase !== null && isFinite(hoverPoint.phase)) ? hoverPoint.phase : NaN);
-            const pStr = isFinite(pv) ? `${pv >= 0 ? '+' : ''}${pv.toFixed(1)}°` : '--°';
-            const gStr = `${hoverPoint.db >= 0 ? '+' : ''}${hoverPoint.db.toFixed(1)} dB`;
-            if (isPhaseOnly) {
-                tipText = `${fmtHz(hoverPoint.freq)} · Phase: ${pStr}`;
-            } else if (isBoth) {
-                tipText = `${fmtHz(hoverPoint.freq)} · Gain: ${gStr} | Phase: ${pStr}`;
-            } else {
-                tipText = `${fmtHz(hoverPoint.freq)} · ${gStr} (raw ${hoverPoint.dut})`;
+            const col = !isPhaseOnly ? '#38bdf8' : '#fbbf24';
+            try {
+                const dbNum = Number(hoverPoint.db);
+                const pv = (hoverPoint.phaseUnwrapped !== undefined && isFinite(hoverPoint.phaseUnwrapped)) ? hoverPoint.phaseUnwrapped :
+                    ((hoverPoint.phase !== undefined && hoverPoint.phase !== null && isFinite(hoverPoint.phase)) ? hoverPoint.phase : NaN);
+                const pStr = isFinite(pv) ? `${pv >= 0 ? '+' : ''}${pv.toFixed(1)}°` : '--°';
+                const gStr = `${dbNum >= 0 ? '+' : ''}${(isFinite(dbNum) ? dbNum : 0).toFixed(1)} dB`;
+                const fStr = fmtHz(Number(hoverPoint.freq) || 0);
+                if (isPhaseOnly) {
+                    tipText = `${fStr} · Phase: ${pStr}`;
+                } else if (isBoth) {
+                    tipText = `${fStr} · Gain: ${gStr} | Phase: ${pStr}`;
+                } else {
+                    tipText = `${fStr} · ${gStr} (raw ${hoverPoint.dut})`;
+                }
+
+                ctx.font = 'bold 11px JetBrains Mono, monospace';
+                ctx.textAlign = 'left';
+                const tipW = ctx.measureText(tipText).width + 16;
+                const tipH = 24;
+                let tipX = hx + 10;
+                let tipY = hy - 30;
+                if (tipX + tipW > padL + plotW) tipX = hx - tipW - 10;
+                if (tipY < padT) tipY = hy + 10;
+
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+                ctx.strokeStyle = col;
+                ctx.lineWidth = 1;
+                ctx.fillRect(tipX, tipY, tipW, tipH);
+                ctx.strokeRect(tipX, tipY, tipW, tipH);
+
+                ctx.fillStyle = col;
+                ctx.fillText(tipText, tipX + 8, tipY + 16);
+            } catch (err) {
+                // Same kind of label, including raw, clamped into the canvas.
+                const d = Number(hoverPoint.db);
+                const dbTxt = isFinite(d) ? `${d.toFixed(1)} dB` : '-- dB';
+                const rawTxt = (hoverPoint.dut !== undefined && hoverPoint.dut !== null) ? ` (raw ${hoverPoint.dut})` : '';
+                tipText = `${fmtHz(Number(hoverPoint.freq) || 0)} · ${dbTxt}${rawTxt}`;
+                ctx.font = 'bold 11px JetBrains Mono, monospace';
+                ctx.textAlign = 'left';
+                const w = ctx.measureText(tipText).width + 16;
+                let x = hx + 10, y = hy - 30;
+                if (x + w > W - 4) x = hx - w - 10;
+                x = Math.max(2, Math.min(x, W - w - 2));
+                y = Math.max(2, Math.min(y, H - 26));
+                ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+                ctx.strokeStyle = col;
+                ctx.lineWidth = 1;
+                ctx.fillRect(x, y, w, 24);
+                ctx.strokeRect(x, y, w, 24);
+                ctx.fillStyle = col;
+                ctx.fillText(tipText, x + 8, y + 16);
+                if (window.console && console.warn) console.warn('fr:tooltip', err);
             }
-
-            ctx.font = 'bold 11px JetBrains Mono, monospace';
-            const tipW = ctx.measureText(tipText).width + 16;
-            const tipH = 24;
-            let tipX = hx + 10;
-            let tipY = hy - 30;
-            if (tipX + tipW > padL + plotW) tipX = hx - tipW - 10;
-            if (tipY < padT) tipY = hy + 10;
-
-            ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-            ctx.strokeStyle = !isPhaseOnly ? '#38bdf8' : '#fbbf24';
-            ctx.lineWidth = 1;
-            ctx.fillRect(tipX, tipY, tipW, tipH);
-            ctx.strokeRect(tipX, tipY, tipW, tipH);
-
-            ctx.fillStyle = !isPhaseOnly ? '#38bdf8' : '#fbbf24';
-            ctx.fillText(tipText, tipX + 8, tipY + 16);
         }
 
         if (viewLo > 0 || viewHi > 0) {

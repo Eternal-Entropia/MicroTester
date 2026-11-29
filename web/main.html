@@ -69,12 +69,38 @@
             height: auto;
         }
 
-        /* Custom Channel Checkboxes */
+        /* Custom Channel Checkboxes - one row, the pills must never shrink into each other */
         .channel-toggles {
             display: flex;
-            gap: 4px;
             flex-wrap: nowrap;
             align-items: center;
+            gap: 6px;
+        }
+
+        .channel-toggles .ch-toggle {
+            flex: 0 0 auto;
+        }
+
+        .ch-toggle span {
+            white-space: nowrap;
+        }
+
+        /* Oscilloscope settings row: the channel buttons need more room than a single
+           1fr column, so the row is a wrapping flex line instead of a grid */
+        #oscConfigGrid {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+        }
+
+        #oscConfigGrid > .config-field {
+            flex: 1 1 135px;
+            min-width: 135px;
+        }
+
+        #oscConfigGrid > #cfgOscChannelsField {
+            flex: 0 0 auto;
+            min-width: 200px;
         }
 
         .ch-toggle {
@@ -367,14 +393,14 @@
             </div>
 
             <nav class="sidebar-nav">
-                <button class="nav-item active" data-panel="voltmeter" title="Voltmeter">
+                <button class="nav-item active" data-panel="voltmeter" title="Multimeter">
                     <span class="nav-item-icon">
                         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
                             stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
                         </svg>
                     </span>
-                    <span>Voltmeter</span>
+                    <span>Multimeter</span>
                     <div class="bg-indicator" id="voltIndicator"></div>
                 </button>
                 <button class="nav-item" data-panel="oscilloscope" title="Oscilloscope">
@@ -518,7 +544,7 @@
 
             <div class="sidebar-footer">
                 <div class="text-xs text-muted" style="text-align: center;">
-                    MicroTester Release v1.5
+                    MicroTester v1.6
                 </div>
             </div>
         </aside>
@@ -528,7 +554,7 @@
 
             <!-- Top Bar -->
             <div class="top-bar">
-                <div class="top-bar-title" id="topBarTitle">Voltmeter</div>
+                <div class="top-bar-title" id="topBarTitle">Multimeter</div>
                 <div class="top-bar-actions">
                     <div class="connection-status">
                         <span class="status-dot disconnected" id="connDot"></span>
@@ -543,7 +569,7 @@
             <!-- Content Area -->
             <div class="content-area">
 
-                <!-- ======================== VOLTMETER ======================== -->
+                <!-- ======================== MULTIMETER ======================== -->
                 <div class="tab-panel active" id="panel-voltmeter">
 
                     <!-- Toolbar Row -->
@@ -553,6 +579,13 @@
                             <button class="btn btn-success btn-sm" id="btnStartStop">
                                 ▶ Start
                             </button>
+                            <!-- V / A / D function switch -->
+                            <div class="mode-toggle mode-toggle-3" data-mode="v" id="funcToggle">
+                                <div class="mode-toggle-slider"></div>
+                                <div class="mode-toggle-option active" data-value="v">V</div>
+                                <div class="mode-toggle-option" data-value="a">A</div>
+                                <div class="mode-toggle-option" data-value="d">Ω</div>
+                            </div>
                         </div>
                         <button class="btn btn-outline btn-sm" id="btnSettings">
                             Settings
@@ -641,6 +674,86 @@
                         </div>
                     </div>
 
+                    <!-- Current (Shunt) Measurement Card -->
+                    <div class="card" id="voltCurrentCard"
+                        style="margin-top: 12px; padding: 14px 18px; display: none;">
+                        <div
+                            style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent-cyan, #38bdf8); margin-bottom: 10px; display: flex; align-items: center; gap: 6px;">
+                            <span>Current Measurement (Shunt)</span>
+                        </div>
+                        <div class="volt-info-row" style="margin-top: 0;">
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Shunt</div>
+                                <div class="volt-info-value text-mono" id="curShunt">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Shunt V</div>
+                                <div class="volt-info-value text-mono" id="curShuntV">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">I DC</div>
+                                <div class="volt-info-value text-mono" id="curDc">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">I RMS (AC)</div>
+                                <div class="volt-info-value text-mono" id="curRms">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Full Scale</div>
+                                <div class="volt-info-value text-mono" id="curFullScale">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Resolution</div>
+                                <div class="volt-info-value text-mono" id="curResolution">-</div>
+                            </div>
+                            <div class="volt-info-item" title="ADC zero offset that is compensated in the reading">
+                                <div class="volt-info-label">Zero Offset</div>
+                                <div class="volt-info-value text-mono" id="curZeroOffset">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Averaging</div>
+                                <div class="volt-info-value text-mono" id="curAveraging">-</div>
+                            </div>
+                        </div>
+                        <div class="text-xs text-muted" style="margin-top: 10px;">
+                            Wiring: put the shunt in series with the load and connect the probe across it
+                            (supply&nbsp;+&nbsp;&rarr;&nbsp;load&nbsp;&rarr;&nbsp;shunt&nbsp;&rarr;&nbsp;probe&nbsp;tip,
+                            supply&nbsp;&minus;&nbsp;&rarr;&nbsp;GND). The current itself comes from an external
+                            source. The 100k/10k input divider must be removed &ndash; the shunt voltage is
+                            measured 1:1, so the ADC input must never see more than VDDA.
+                        </div>
+                    </div>
+
+                    <!-- Continuity Test Card -->
+                    <div class="card" id="voltDiodeCard"
+                        style="margin-top: 12px; padding: 14px 18px; display: none;">
+                        <div
+                            style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent-cyan, #38bdf8); margin-bottom: 10px; display: flex; align-items: center; gap: 6px;">
+                            <span>Continuity Test</span>
+                        </div>
+                        <div class="volt-info-row" style="margin-top: 0;">
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Forward (bias up)</div>
+                                <div class="volt-info-value text-mono" id="dioV1">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Node (ADC)</div>
+                                <div class="volt-info-value text-mono" id="dioNode">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Continuity</div>
+                                <div class="volt-info-value text-mono" id="dioContinuity">-</div>
+                            </div>
+                            <div class="volt-info-item">
+                                <div class="volt-info-label">Test Current</div>
+                                <div class="volt-info-value text-mono" id="dioCurrent">-</div>
+                            </div>
+                        </div>
+                        <div class="text-xs text-muted" style="margin-top: 10px;" id="dioHint">
+                            Measure across the part: one probe on the anode, the other on GND.
+                        </div>
+                    </div>
+
                     <!-- Status Flags -->
                     <div class="status-bar">
                         <div class="status-flag">
@@ -658,7 +771,7 @@
 
                     <!-- Settings Panel (hidden by default) -->
                     <div class="config-panel collapsed" id="voltConfig">
-                        <div class="config-title">Voltmeter Settings</div>
+                        <div class="config-title">Multimeter Settings</div>
 
                         <div class="config-grid">
                             <div class="config-field">
@@ -684,22 +797,20 @@
                                     <option value="8">+8 bits (65536 samples)</option>
                                 </select>
                             </div>
-                            <div class="config-field" id="cfgVoltAcRateField">
-                                <label>AC ADC Rate</label>
-                                <select id="cfgVoltAcRate">
+                            <div class="config-field" id="cfgVoltRateField">
+                                <label>ADC Sample Rate</label>
+                                <select id="cfgVoltRate">
+                                    <option value="1000">1 kHz (Nyquist 500 Hz)</option>
                                     <option value="10000" selected>10 kHz (default, Nyquist 5 kHz)</option>
-                                    <option value="20000">20 kHz (Nyquist 10 kHz)</option>
-                                    <option value="40000">40 kHz (Nyquist 20 kHz)</option>
-                                    <option value="80000">80 kHz (Nyquist 40 kHz)</option>
+                                    <option value="50000">50 kHz (Nyquist 25 kHz)</option>
                                     <option value="100000">100 kHz (Nyquist 50 kHz)</option>
-                                    <option value="200000">200 kHz (Nyquist 100 kHz)</option>
-                                    <option value="400000">400 kHz (Nyquist 200 kHz)</option>
-                                    <option value="800000">800 kHz (Nyquist 400 kHz)</option>
+                                    <option value="250000">250 kHz (Nyquist 125 kHz)</option>
+                                    <option value="500000">500 kHz (Nyquist 250 kHz)</option>
                                     <option value="1000000">1 MHz (Nyquist 500 kHz)</option>
-                                    <option value="1500000">1.5 MHz (Nyquist 750 kHz)</option>
                                     <option value="2000000">2 MHz (Nyquist 1 MHz)</option>
-                                    <option value="2400000">2.4 MHz (Nyquist 1.2 MHz)</option>
+                                    <option value="2800000">2.8 MHz (12-bit max; firmware caps at 2.4 MHz)</option>
                                 </select>
+                                <div class="text-xs text-muted" id="voltRateHint"></div>
                             </div>
                             <div class="config-field" id="cfgVoltAcChunkField">
                                 <label>AC Chunk (samples/packet)</label>
@@ -723,8 +834,41 @@
                                     <option value="±30" data-divider="21.0" data-baseoffset="0.0" data-bias="true"
                                         data-autopolarity="false">±30V Forced Bias (no auto-switch)</option>
                                     <option value="0..3.3" data-divider="1.0" data-baseoffset="0.0" data-bias="false"
-                                        data-autopolarity="false">0..3.3V Direct Input (1:1)</option>
+                                        data-autopolarity="false">0..3.3V Direct Input (1:1) — also used for shunt/current</option>
+                                    <option value="±300" data-label="±300V" data-divider="101.0" data-divider-on="201.0"
+                                        data-vz-on="1.642" data-baseoffset="0.0" data-bias="false"
+                                        data-autopolarity="true" data-rangeoverride="true">±300V Auto-Polarity (1M / 10k / 10k)</option>
+                                    <option value="±300-forced" data-label="±300V" data-divider="201.0" data-divider-on="201.0"
+                                        data-vz-on="1.642" data-baseoffset="0.0" data-bias="true"
+                                        data-autopolarity="false" data-rangeoverride="true">±300V Forced Bias (no auto-switch, 201x)</option>
                                 </select>
+                            </div>
+                            <div class="config-field" id="cfgVoltShuntField" style="display: none;">
+                                <label>Shunt</label>
+                                <select id="cfgVoltShunt">
+                                    <option value="0.1">0.1 Ω</option>
+                                    <option value="0.5">0.5 Ω</option>
+                                    <option value="1" selected>1 Ω</option>
+                                    <option value="3.3">3.3 Ω</option>
+                                    <option value="5">5 Ω</option>
+                                    <option value="10">10 Ω</option>
+                                    <option value="50">50 Ω</option>
+                                    <option value="100">100 Ω</option>
+                                    <option value="500">500 Ω</option>
+                                    <option value="1000">1000 Ω</option>
+                                    <option value="custom">Custom…</option>
+                                </select>
+                            </div>
+                            <div class="config-field" id="cfgVoltShuntCustomField" style="display: none;">
+                                <label>Custom Shunt (Ω)</label>
+                                <input type="number" id="cfgVoltShuntCustom" value="1" min="0.000001" step="0.1">
+                            </div>
+                            <div class="config-field" id="cfgVoltBuzzerField" style="display: none;">
+                                <label>Continuity Beep</label>
+                                <label class="ch-toggle ch-blue">
+                                    <input type="checkbox" id="cfgVoltBuzzer" checked>
+                                    <span>Sound on a short (0 V)</span>
+                                </label>
                             </div>
                         </div>
 
@@ -749,6 +893,9 @@
                             </button>
                             <button class="btn btn-outline btn-sm" id="btnOscAutoScale">
                                 Auto Set
+                            </button>
+                            <button class="btn btn-outline btn-sm" id="btnOscSpectrum" title="Browser-side FFT spectrum analyzer">
+                                Spectrum
                             </button>
                         </div>
 
@@ -787,9 +934,8 @@
                     <!-- Settings Panel (hidden by default) -->
                     <div class="config-panel collapsed" id="oscConfigPanel">
                         <div class="config-title">Oscilloscope Settings</div>
-                        <div class="config-grid"
-                            style="grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px;">
-                            <div class="config-field" style="min-width: 170px; flex-shrink: 0;">
+                        <div class="config-grid" id="oscConfigGrid">
+                            <div class="config-field" id="cfgOscChannelsField">
                                 <label>Channels</label>
                                 <div class="channel-toggles">
                                     <label class="ch-toggle ch-blue">
@@ -825,10 +971,9 @@
                                     <option value="malias">Aliasing manual (zone)</option>
                                     <option value="usample">Undersample (manual carrier)</option>
                                 </select>
-                                <div class="text-xs text-muted">Alias/Auto HF: sine best — square/PWM folds harmonics</div>
                             </div>
                             <div class="config-field">
-                                <label>Sample Rate (kHz)</label>
+                                <label title="ADC sampling rate set by TIM2 TRGO. In multi-channel mode this is the total conversion rate (per channel = rate / channels); in ETS / aliasing modes it is the hardware Fs used as the sampling/LO rate.">ADC Sample Rate</label>
                                 <select id="cfgOscSampleRate">
                                     <option value="1">1 kHz</option>
                                     <option value="10">10 kHz</option>
@@ -877,12 +1022,18 @@
                             <div class="config-field">
                                 <label>Voltage Range</label>
                                 <select id="cfgOscVoltRange">
-                                    <option value="±30" data-divider="21.0" data-baseoffset="0.0" data-bias="true"
-                                        data-autopolarity="true" selected>±30V Auto-Polarity</option>
-                                    <option value="±30" data-divider="21.0" data-baseoffset="0.0" data-bias="true"
-                                        data-autopolarity="false">±30V Forced Bias (no auto-switch)</option>
+                                    <option value="±30" data-divider="11.0" data-divider-on="21.0" data-vz-on="1.571"
+                                        data-baseoffset="0.0" data-bias="false" data-autopolarity="true" selected>±30V Auto-Polarity</option>
+                                    <option value="±30" data-divider="21.0" data-divider-on="21.0" data-baseoffset="0.0"
+                                        data-bias="true" data-autopolarity="false">±30V Forced Bias (no auto-switch)</option>
                                     <option value="0..3.3" data-divider="1.0" data-baseoffset="0.0" data-bias="false"
                                         data-autopolarity="false">0..3.3V Direct Input (1:1)</option>
+                                    <option value="±300" data-divider="101.0" data-divider-on="201.0" data-vz-on="1.642"
+                                        data-baseoffset="0.0" data-bias="false" data-autopolarity="true"
+                                        data-rangeoverride="true">±300V Auto-Polarity (1M / 10k / 10k)</option>
+                                    <option value="±300-forced" data-divider="201.0" data-divider-on="201.0"
+                                        data-vz-on="1.642" data-baseoffset="0.0" data-bias="true"
+                                        data-autopolarity="false" data-rangeoverride="true">±300V Forced Bias (no auto-switch, 201x)</option>
                                 </select>
                             </div>
                             <div class="config-field">
@@ -912,6 +1063,48 @@
                                     style="width: 100px; font-family: 'JetBrains Mono', monospace;">
                             </div>
                         </div>
+
+                        <!-- Spectrum analyzer settings (only while the spectrum view is on) -->
+                        <div id="cfgOscSpectrum" style="display: none;">
+                            <div class="config-title" style="margin-top: 14px; font-size: 13px;">Spectrum Analyzer</div>
+                            <div class="config-grid"
+                                style="grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px;">
+                                <div class="config-field">
+                                    <label>FFT Length</label>
+                                    <select id="cfgOscFftSize">
+                                        <option value="128">128 points</option>
+                                        <option value="256">256 points</option>
+                                        <option value="512" selected>512 points</option>
+                                        <option value="1024">1024 points</option>
+                                    </select>
+                                    <div class="text-xs text-muted">Limited by the frame length the device sends</div>
+                                </div>
+                                <div class="config-field">
+                                    <label>Vertical Span</label>
+                                    <select id="cfgOscSpecSpan">
+                                        <option value="20">20 dB</option>
+                                        <option value="40">40 dB</option>
+                                        <option value="60" selected>60 dB</option>
+                                        <option value="100">100 dB</option>
+                                    </select>
+                                </div>
+                                <div class="config-field">
+                                    <label>Auto Scale</label>
+                                    <label class="ch-toggle ch-blue">
+                                        <input type="checkbox" id="cfgOscSpecAuto" checked>
+                                        <span>Follow peak</span>
+                                    </label>
+                                </div>
+                            </div>
+                            <div class="text-xs text-muted" style="margin-top: 10px;">
+                                The spectrum is computed in the browser from the very same frames the
+                                waveform is drawn from (Hann window + FFT), so no firmware change is
+                                needed. Click on the spectrum to place a marker.<br>
+                                When the frame is decimated by the device (a slow time base), the
+                                amplitudes come from a peak-detect envelope and read a few percent
+                                low - zoom in for exact values.
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Main Canvas Area -->
@@ -922,6 +1115,16 @@
                             Channels are not time-synchronized
                         </div>
                         <canvas id="oscCanvas" style="width: 100%; height: 100%; display: block;"></canvas>
+                    </div>
+
+                    <!-- Draggable divider between waveform and FFT spectrum -->
+                    <div class="panel-splitter" id="oscSplitter" title="Drag to resize waveform / spectrum — double click to reset"
+                        style="display: none;"></div>
+
+                    <!-- Spectrum Analyzer (browser-side FFT of the same frames) -->
+                    <div class="osc-display-container card" id="oscSpectrumContainer"
+                        style="flex: 1; padding: 0; overflow: hidden; position: relative; min-height: 300px; display: none;">
+                        <canvas id="oscSpectrumCanvas" style="width: 100%; height: 100%; display: block;"></canvas>
                     </div>
 
                     <!-- Measurement Info Row -->
@@ -966,6 +1169,20 @@
                                 title="Ultra-Small Capacitors (1-80pF)">
                                 pF Mode
                             </button>
+                            <button class="btn btn-outline btn-sm" id="btnLcMode"
+                                title="LC resonant tank: ring-down measurement of f0, then solves L and/or C of a parallel L||C tank wired across two probes. Auto mode uses Rdc + ring damping; enter a known C or L for higher precision.">
+                                LC Mode
+                            </button>
+                            <select id="lcKnownSel" title="Which tank element is known. Auto solves both L and C from Rdc and the ring damping (lower precision)."
+                                style="padding: 4px 8px; font-size: 12px;">
+                                <option value="auto">LC: Auto (L+C)</option>
+                                <option value="c">LC: Known C &rarr; L</option>
+                                <option value="l">LC: Known L &rarr; C</option>
+                            </select>
+                            <input id="lcKnownVal" type="number" min="0" step="any" placeholder="1000"
+                                title="Known element value: capacitance in pF or inductance in uH (see selected mode)"
+                                style="display: none; width: 90px; padding: 4px 8px; font-size: 12px;">
+                            <span id="lcKnownUnit" class="text-muted" style="display: none; font-size: 12px;"></span>
                         </div>
                         <div id="compStatus" class="comp-status idle">
                             Connect a component to probes TP1, TP2, TP3
@@ -1191,22 +1408,6 @@
                                 </canvas>
                             </div>
                         </div>
-                        <div class="sdr-hint" style="margin-top: 8px;">
-                            Click the spectrum or waterfall to tune. <b>Mouse wheel</b> = tune ±10 kHz (0–30
-                            MHz) · <b>Shift + wheel</b> = waterfall gain. The waterfall is a fixed alias
-                            lens: <i>all RF of the same fold parity maps onto the same columns</i>, so a
-                            stripe can be a "ghost" of a different band — verify by ear; the audio always
-                            follows the exact <b>T</b> frequency shown in the ruler corner. In the
-                            mixer's <b>Aligned</b> LO mode the picture stays clean everywhere: the LO
-                            sits on the fs/2 grid so its harmonics alias onto the screen edges, windows
-                            repeat every h·fs (h = 1/3/5, deeper ones hear weaker), and the MIR windows
-                            simply show the odd-fold content like alias zones. Where the grid offers
-                            nothing better than a deep harmonic (h = 5: conversion −14 dB, e.g.
-                            4.51–5.49 MHz @ fs 1000k) or has no window at all (16–17, 22–23 MHz),
-                            the receiver falls back to the plain ladder window at full strength —
-                            the status marks those slots <b>FB</b> and the harmonic comb returns there
-                            only; try a different fs for a cleaner aligned cover.
-                        </div>
                     </div>
 
                     <!-- Demod card -->
@@ -1253,49 +1454,34 @@
                             </div>
 
                             <div class="config-field" style="min-width: 190px;"
-                                title="External Polyakov mixer (2 antiparallel Schottky diodes, 2nd-harmonic conversion): IF = RF − 2·LO. LO is the device's own PWM square: f_LO = (f − 8 kHz)/2, so LO ≤ 15 MHz covers the whole 3–30 MHz.">
+                                title="External Polyakov mixer (2 antiparallel Schottky diodes, 2nd-harmonic conversion): IF = RF − 2·LO. LO is the device's own exact Σ-Δ sine on PB5 through the π-filter: f_LO = (f − 8 kHz)/2, realized within 0.005 Hz up to 15 MHz (π-filter design ceiling; the whole 3–30 MHz HF range is covered).">
                                 <label>Mixer (Polyakov, 2nd harm.)</label>
                                 <select id="sdrMixMode">
                                     <option value="0" selected>Off (direct ADC)</option>
-                                    <option value="1">On — LO = PWM gen</option>
+                                    <option value="1">On — LO = Σ-Δ sine (PB5)</option>
                                 </select>
                             </div>
 
                             <div class="config-field" id="sdrMixLoField" style="min-width: 170px; display: none;"
-                                title="PWM output driving the mixer LO (100–200 Ω series into the mixer). Must not be the same pin as the antenna input; TIM2 pins (PA0/PB3) are excluded — the SDR capture timer lives on TIM2.">
-                                <label>MIX LO pin · <span id="sdrMixerLo" style="color: #4ade80;"></span></label>
-                                <select id="sdrMixLoPin">
-                                    <option value="0">PA8 (TIM1_CH1)</option>
-                                    <option value="1">PA9 (TIM1_CH2)</option>
-                                    <option value="2" selected>PA10 (TIM1_CH3)</option>
-                                    <option value="3">PB0 (TIM3_CH3)</option>
-                                </select>
+                                title="Σ-Δ sine LO (PB5, hardwired SPI1-MOSI lane) drives the mixer through the π-filter 200 pF / 1 µH / 200 pF + image trap, then the diode pair; PA5 is the kept SPI clock — do not jumper it. LO amplitude ~0.75 × 3.3 V ≈ 0.9 V before the filter.">
+                                <label>MIX LO out · <span id="sdrMixerLo" style="color: #4ade80;"></span></label>
+                                <div style="color: #cbd5e1; font-size: 12px; padding-top: 4px;">PB5 (Σ-Δ sine)</div>
                             </div>
 
                             <div class="config-field" id="sdrMixModeField" style="min-width: 150px; display: none;"
-                                title="Auto: the LO follows the tuned frequency (window = 2*LO .. 2*LO + span). Aligned: the LO is locked to the fs/2 grid (j*500 kHz @ fs 1000k), so every LO harmonic aliases onto the screen edges instead of dumping a comb into the band; windows repeat every h*fs (h = commutation harmonic, deeper ones hear weaker); mirrored MIR windows are part of the same grid; slots with only deep harmonics fall back to the plain ladder (FB in the status). Manual: you set the LO yourself; GAP in the status means the channel fell outside that window.">
+                                title="Auto: the LO follows the tuned frequency (window = 2*LO .. 2*LO + fs/2), every parking is exact. Aligned: the LO is locked to the fs/2 grid (j*500 kHz @ fs 1000k), so LO feedthrough and all products alias onto the screen edges; windows repeat every fs (anchor 2*LO), mirrored MIR windows are part of the same grid; slots without any usable grid window keep the nearest grid node — ALG GAP in the status, no off-grid windows ever. Manual: you set the LO yourself (exact as typed); GAP in the status means the channel fell outside that window.">
                                 <label>LO mode</label>
                                 <select id="sdrMixLoMode">
                                     <option value="auto" selected>Auto — follow tune</option>
-                                    <option value="aligned">Aligned — fs/2 grid</option>
+                                    <option value="aligned">Aligned — fs grid</option>
                                     <option value="manual">Manual</option>
                                 </select>
                             </div>
 
-                            <div class="config-field" id="sdrMixHField" style="min-width: 130px; display: none;"
-                                title="Aligned mode only: max commutation harmonic for the RX window. h=1 mixes at full strength, h=3 loses 9.5 dB, h=5 loses 14 dB — deeper harmonics add coverage but hear weaker.">
-                                <label>Max harmonic</label>
-                                <select id="sdrMixHMax">
-                                    <option value="1">1 · 0 dB</option>
-                                    <option value="3">3 · −9.5 dB</option>
-                                    <option value="5" selected>5 · −14 dB</option>
-                                </select>
-                            </div>
-
                             <div class="config-field" id="sdrMixManualField" style="min-width: 120px; display: none;"
-                                title="LO in MHz, quantized to the nearest PWM ladder node (84 MHz / integer). Applies on Enter/blur; starts the new LO at once when the SDR runs. GAP = channel outside the window.">
+                                title="LO in MHz, exact as typed (2 kHz .. 15 MHz, the mixer π-filter design ceiling; the generator itself can do 21 MHz but the mixer parking never asks above 15). Applies on Enter/blur; starts the new LO at once when the SDR runs. GAP = channel outside the window.">
                                 <label>Manual LO (MHz)</label>
-                                <input id="sdrMixLoMhz" type="number" min="0.002" max="42" step="0.001"
+                                <input id="sdrMixLoMhz" type="number" min="0.002" max="15" step="0.001"
                                     placeholder="auto" style="width: 100%;">
                             </div>
 
@@ -1354,6 +1540,114 @@
 
                         <div class="sdr-hint" style="margin-top: 12px;">
                             <b>EXPERIMENTAL</b>
+                        </div>
+                    </div>
+
+                    <!-- Sweep scan: browser-driven spectrum analyzer (CMD_SDR_SNAP + PKT_SDR_DDC) -->
+                    <div class="card">
+                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 10px;">
+                            <div class="config-title" style="margin-bottom: 0;">Sweep Scan (browser FFT spectrum analyzer)</div>
+                            <span class="text-xs text-mono" id="scanReadout"
+                                style="color: #4ade80; min-width: 200px; text-align: right;">&nbsp;</span>
+                        </div>
+                        <div style="display: flex; gap: 14px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 10px;">
+                            <button class="btn btn-success btn-sm" id="btnScanStart">Start sweep</button>
+                            <button class="btn btn-danger btn-sm" id="btnScanStop" disabled>Stop sweep</button>
+                            <div class="config-field" style="min-width: 110px; margin: 0;">
+                                <label>From (MHz)</label>
+                                <input type="number" id="scanFrom" step="0.05" min="0" max="60" style="width: 100%;">
+                            </div>
+                            <div class="config-field" style="min-width: 110px; margin: 0;">
+                                <label>To (MHz)</label>
+                                <input type="number" id="scanTo" step="0.05" min="0.001" max="60" style="width: 100%;">
+                            </div>
+                            <div class="config-field" style="min-width: 150px; margin: 0;">
+                                <label>Sample rate (fs)</label>
+                                <select id="cfgScanFs">
+                                    <option value="1500">1500 kHz</option>
+                                    <option value="1000" selected>1000 kHz</option>
+                                    <option value="800">800 kHz</option>
+                                    <option value="500">500 kHz</option>
+                                    <option value="250">250 kHz</option>
+                                </select>
+                            </div>
+                            <div class="config-field" style="min-width: 150px; margin: 0;"
+                                title="CIC decimation of the DDC channel: R = fs / fs_out. Larger R = finer RBW and smaller per-step span (slower sweep).">
+                                <label>Resolution (CIC ÷R)</label>
+                                <select id="cfgScanR">
+                                    <option value="0">÷32 (RBW ~46 Hz)</option>
+                                    <option value="1">÷16 (RBW ~92 Hz)</option>
+                                    <option value="2">÷8 (RBW ~183 Hz)</option>
+                                    <option value="3" selected>÷4 (RBW ~366 Hz)</option>
+                                </select>
+                            </div>
+                            <div class="config-field" style="min-width: 175px; margin: 0;"
+                                title="Per-step window: wider windows mean fewer steps (faster sweep), but the CIC passband needs more compensation at the edges, so the noise floor rises slightly near step seams.">
+                                <label>Window / speed</label>
+                                <select id="cfgScanWin">
+                                    <option value="0.25" selected>Normal · step 125 kHz</option>
+                                    <option value="0.3333333333333333">Fast · step 167 kHz</option>
+                                    <option value="0.4">Turbo · step 200 kHz</option>
+                                </select>
+                            </div>
+                            <div class="config-field" style="min-width: 140px; margin: 0;">
+                                <label>Antenna input (ADC pin)</label>
+                                <select id="cfgScanPin">
+                                    <option value="0" selected>PA1 (TP/CH1)</option>
+                                    <option value="1">PA2</option>
+                                    <option value="2">PA3</option>
+                                    <option value="3">PA4</option>
+                                    <option value="4">PA5</option>
+                                    <option value="5">PA6</option>
+                                    <option value="6">PA7</option>
+                                    <option value="7">PB0</option>
+                                    <option value="8">PB1</option>
+                                </select>
+                            </div>
+                            <div class="config-field" style="min-width: 110px; margin: 0;">
+                                <label>Average</label>
+                                <select id="cfgScanAvg">
+                                    <option value="1" selected>1 (off)</option>
+                                    <option value="2">2</option>
+                                    <option value="4">4</option>
+                                    <option value="8">8</option>
+                                    <option value="16">16</option>
+                                </select>
+                            </div>
+                            <div class="config-field" style="min-width: 130px; margin: 0;">
+                                <label>Peak hold</label>
+                                <div style="display: flex; gap: 8px; align-items: center;">
+                                    <input type="checkbox" id="scanPeakHold" />
+                                    <button class="btn btn-outline btn-sm" id="scanResetPeak">Reset</button>
+                                </div>
+                            </div>
+                            <div class="config-field" style="min-width: 90px; margin: 0;" title="Top of the vertical scale, dBFS (0 dBFS = full-scale coherent tone into the 8-bit ADC).">
+                                <label>Ref (dB)</label>
+                                <input type="number" id="scanRef" step="5" style="width: 100%;">
+                            </div>
+                            <div class="config-field" style="min-width: 90px; margin: 0;" title="Vertical span in dB. Shift+wheel on the plot zooms this; plain wheel zooms the frequency span.">
+                                <label>Range (dB)</label>
+                                <input type="number" id="scanRange" step="10" style="width: 100%;">
+                            </div>
+                        </div>
+                        <div style="width: 100%; border-radius: var(--radius-sm); overflow: hidden; background: #0b1120;">
+                            <canvas id="scanCanvas" style="width: 100%; height: 300px; display: block; cursor: crosshair;"></canvas>
+                        </div>
+                        <div class="status-bar" style="margin-top: 10px;">
+                            <div class="status-flag">
+                                <span class="text-muted" id="scanStatus">Stopped</span>
+                            </div>
+                        </div>
+                        <div class="sdr-hint" style="margin-top: 8px;">
+                            The scan backend runs in the browser: per step it tunes the SDR, waits a short settle,
+                            grabs one complex I/Q snapshot of the CIC channel (entirely post-tune, no image fold)
+                            and FFTs it here. Windows tile the band edge-to-edge; the CIC passband droop is
+                            compensated per bin, so step seams stay flat. <b>Click</b> = marker ·
+                            <b>wheel</b> = frequency zoom around the cursor · <b>drag</b> = pan ·
+                            <b>double-click</b> = reset zoom · <b>Shift+wheel</b> = vertical dB zoom.
+                            While active this owns the SDR exclusively — the
+                            radio receiver above stops streaming until restarted there. No RF preselector:
+                            very strong out-of-band stations can still reflect as mirrors, same as in the radio.
                         </div>
                     </div>
                 </div>
@@ -1574,8 +1868,6 @@
                                         <option value="1">PA9 (TIM1_CH2)</option>
                                         <option value="2">PA10 (TIM1_CH3)</option>
                                         <option value="3">PB0 (TIM3_CH3)</option>
-                                        <option value="8">PA0 (TIM2_CH1)</option>
-                                        <option value="9">PB3 (TIM2_CH2)</option>
                                     </select>
                                 </div>
                                 <div class="config-field">
@@ -1771,7 +2063,25 @@
                                         <option value="sd_tri">Triangle</option>
                                         <option value="sd_square">Square</option>
                                         <option value="sd_dc">DC Constant Voltage</option>
-                                        <option value="sd_noise">White Noise (Uniform, ≥100 kHz)</option>
+                                        <option value="sd_noise">White Noise (flat, ≥100 kHz)</option>
+                                        <option value="sd_noise_pink">Pink Noise (1/f)</option>
+                                        <option value="sd_noise_brown">Brown Noise (1/f²)</option>
+                                        <option value="sd_noise_blue">Blue Noise (f)</option>
+                                        <option value="sd_noise_violet">Violet Noise (f²)</option>
+                                    </select>
+                                </div>
+                                <div class="config-field">
+                                    <label>Amplitude (%)</label>
+                                    <input type="range" id="cfgSdAmplitude" min="10" max="80" step="1" value="75"
+                                        style="width: 100%;">
+                                    <div class="text-xs text-muted" id="lblSdAmplitude">75 % (0.75 FS)</div>
+                                </div>
+                                <div class="config-field">
+                                    <label>Σ-Δ Modulator Order</label>
+                                    <select id="cfgSdOrder">
+                                        <option value="1">1st order (stable, more noise)</option>
+                                        <option value="2" selected>2nd order (default)</option>
+                                        <option value="3">3rd order (highest order, needs low amplitude)</option>
                                     </select>
                                 </div>
                                 <!-- Presets -->
@@ -1947,9 +2257,7 @@
                                         <option value="3">SSB (Hilbert USB/LSB)</option>
                                         <option value="4">Class-D (PWM Duty)</option>
                                     </select>
-                                    <div class="text-xs text-muted" id="modModeHint">
-                                        AM: s = (1 + m·env)·sin(2π·Fc·t). Carrier is generated live on the ΣΔ bitstream.
-                                    </div>
+                                    <div class="text-xs text-muted" id="modModeHint"></div>
                                 </div>
                                 <div class="config-field" id="modSidebandField" style="display: none;">
                                     <label>Sideband (SSB)</label>
@@ -1964,6 +2272,7 @@
                                     <select id="cfgModSource">
                                         <option value="0" selected>Internal tone (freq below)</option>
                                         <option value="1">External signal via ADC</option>
+                                        <option value="2">USB audio (browser mic / file)</option>
                                     </select>
                                 </div>
                                 <div class="config-field" id="modToneField">
@@ -1994,7 +2303,6 @@
                                         <option value="5">HQ — 1.31 Mbps (heavier CPU, best for AM/FM)</option>
                                         <option value="6" selected>STD — 656 kbps (recommended)</option>
                                     </select>
-                                    <div class="text-xs text-muted">Oversampling = bitrate / 32 kS/s. Add an RC filter after PB5 (e.g. 10 kΩ + 10 nF).</div>
                                 </div>
                             </div>
 
@@ -2160,6 +2468,35 @@
                         </div>
                     </div>
 
+                    <!-- USB Audio Source Card (browser-encoded PCM) -->
+                    <div class="card" id="modUsbCard" style="display: none;">
+                        <div class="config-title">USB Audio Source (encoded in the browser)</div>
+                        <div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 24px;">
+                            <div style="display: flex; flex-direction: column; gap: 10px; flex: 1; min-width: 260px;">
+                                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                    <button class="btn btn-sm btn-success" id="modUsbMicBtn">Microphone ON</button>
+                                    <button class="btn btn-sm btn-info" id="modUsbFileBtn">Choose audio file…</button>
+                                    <button class="btn btn-sm btn-warning" id="modUsbStopBtn">Stop audio</button>
+                                    <input type="file" id="modUsbFile" accept="audio/*" style="display: none;">
+                                </div>
+                                <label style="display: inline-flex; gap: 8px; align-items: center;">
+                                    <input type="checkbox" id="modUsbLoop" checked> Loop file
+                                </label>
+                                <div class="text-xs text-muted" id="modUsbFileName">No file loaded</div>
+                                <div class="text-xs text-muted">Mic/file → 32 kHz mono int8 → WebUSB (CMD_MOD_AUDIO_DATA). Encoding happens here, in the browser; the MCU only modulates the stream.</div>
+                            </div>
+                            <div style="display: flex; flex-direction: column; gap: 10px; flex: 1; min-width: 220px;">
+                                <div class="config-field">
+                                    <label>Input level</label>
+                                    <div style="height: 12px; background:#1e293b; border-radius:6px; overflow:hidden; border:1px solid rgba(255,255,255,.15);">
+                                        <div id="modUsbLevelBar" style="height:100%; width:0%; background:#38bdf8;"></div>
+                                    </div>
+                                </div>
+                                <div class="text-xs text-mono" id="modUsbStatus">Idle</div>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Parameters Output Row -->
                     <div class="volt-info-row">
                         <div class="volt-info-item">
@@ -2191,7 +2528,7 @@
                     <div class="card">
                         <div class="text-xs text-muted">
                             May run together with the oscilloscope (tone source only). While the external ADC source is active, other
-                            modes (osc/voltmeter) are temporarily released. Stop the modulator before using the sigma-delta DAC tab.
+                            modes (osc/multimeter) are temporarily released. Stop the modulator before using the sigma-delta DAC tab.
                         </div>
                     </div>
                 </div><!-- /panel-modulator -->
@@ -2214,7 +2551,7 @@
                                     <span>Channel Probe Calibration</span>
                                 </h4>
                                 <p class="text-sm text-muted" style="margin-bottom: 16px; font-size: 12px;">
-                                    Offsets and resistor divider corrections are applied globally to both the Voltmeter
+                                    Offsets and resistor divider corrections are applied globally to both the Multimeter
                                     and Oscilloscope channels.
                                 </p>
                                 <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
@@ -2431,80 +2768,110 @@
                         </div>
 
                         <div style="font-size: 18px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px;">
-                            MicroTester Release v1.5
+                            MicroTester v1.6
                         </div>
 
                         <div style="font-size: 14px; color: var(--text-secondary); margin-bottom: 24px;">
                             MicroTester by Eternal-Entropia
                         </div>
-
-                        <div
-                            style="margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border-color); display: flex; flex-direction: column; align-items: flex-start; gap: 10px;">
-                            <div class="config-field" style="text-align: left;">
-                                <label>Show Fc Marker (Bode Plot)</label>
-                                <label class="st-toggle">
-                                    <input type="checkbox" id="cfgFrShowFc">
-                                    <span class="st-track">
-                                        <span class="st-label st-on">ON</span>
-                                        <span class="st-label st-off">OFF</span>
-                                        <span class="st-thumb"></span>
-                                    </span>
-                                </label>
-                            </div>
-                            <div class="config-field" style="text-align: left;">
-                                <label>Show 3.3V HIGH / 0V LOW Labels (PWM &amp; Signal Generator)</label>
-                                <label class="st-toggle">
-                                    <input type="checkbox" id="cfgShowLevelLabels" checked>
-                                    <span class="st-track">
-                                        <span class="st-label st-on">ON</span>
-                                        <span class="st-label st-off">OFF</span>
-                                        <span class="st-thumb"></span>
-                                    </span>
-                                </label>
-                            </div>
-                            <div class="config-field" style="text-align: left;">
-                                <label>Component Tester Oversampling</label>
-                                <select id="cfgCompOversample" style="width: 140px; font-size: 13px;"
+                        <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border-color); display: flex; flex-direction: column; align-items: flex-start; gap: 10px;">
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Oscilloscope</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Oscilloscope AC Chunk (samples/frame)</label>
+                                    <select id="cfgOscChunk" style="width: 160px; font-size: 13px;"
+                                    title="Points the device puts into one oscilloscope USB frame. Fewer points = less USB traffic and a faster frame rate, at the price of the drawn resolution.">
+                                    <option value="128">128 samples</option>
+                                    <option value="256">256 samples</option>
+                                    <option value="512">512 samples</option>
+                                    <option value="1024">1024 samples</option>
+                                    <option value="1600" selected>1600 samples (default)</option>
+                                    </select>
+                                    </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Component Tester</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Component Tester Oversampling</label>
+                                    <select id="cfgCompOversample" style="width: 140px; font-size: 13px;"
                                     title="ADC averaging for Component Tester (higher = more accurate, slower)">
                                     <option value="128" selected>128x (default)</option>
                                     <option value="256">256x</option>
                                     <option value="512">512x</option>
                                     <option value="1024">1024x (max accuracy)</option>
-                                </select>
-                            </div>
-                            <div class="config-field" style="text-align: left;">
-                                <label>Xc Calculation Frequency (Hz)</label>
-                                <input type="number" id="cfgCompFreq" min="1" max="1000000" step="1" value="120"
+                                    </select>
+                                    </div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Xc Calculation Frequency (Hz)</label>
+                                    <input type="number" id="cfgCompFreq" min="1" max="1000000" step="1" value="120"
                                     style="width: 140px; font-size: 13px;"
                                     title="Frequency in Hz used on the PC to calculate capacitive reactance Xc = 1/(2*pi*f*C) and inductive reactance XL = 2*pi*f*L">
-                            </div>
-                            <div class="config-field" style="text-align: left;">
-                                <label>Resistor Color Bands Rounding</label>
-                                <select id="cfgResistorBandRounding" style="width: 140px; font-size: 13px;"
+                                    </div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Resistor Color Bands Rounding</label>
+                                    <select id="cfgResistorBandRounding" style="width: 140px; font-size: 13px;"
                                     title="Snap measured resistance to a standard E-series value ONLY for the resistor color-band picture (measured value display is unchanged)">
                                     <option value="off">Off (exact measured)</option>
                                     <option value="E12" selected>E12</option>
                                     <option value="E24">E24</option>
                                     <option value="E48">E48</option>
                                     <option value="E96">E96</option>
-                                </select>
-                            </div>
-                            <div class="config-field" style="text-align: left;">
-                                <label>Show Debug Logs (Component Tester &amp; Frequency Response)</label>
-                                <label class="st-toggle">
+                                    </select>
+                                    </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Frequency Response</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Show Fc Marker (Bode Plot)</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgFrShowFc">
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Signal Generator</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Show 3.3V HIGH / 0V LOW Labels (PWM &amp; Signal Generator)</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgShowLevelLabels" checked>
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Window</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Double click a menu entry opens a second window</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgSplitOnDoubleClick" checked>
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    <div class="text-xs text-muted" style="margin-top: 4px;">
+                                    A double click on a menu entry splits the page: the function that was
+                                    selected before stays on top, the clicked one opens below it.
+                                    </div>
+                                    </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Debug</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Show Debug Logs (Component Tester &amp; Frequency Response)</label>
+                                    <label class="st-toggle">
                                     <input type="checkbox" id="cfgShowDebugLog">
                                     <span class="st-track">
-                                        <span class="st-label st-on">ON</span>
-                                        <span class="st-label st-off">OFF</span>
-                                        <span class="st-thumb"></span>
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
                                     </span>
-                                </label>
-                            </div>
+                                    </label>
+                                    </div>
                         </div>
                     </div>
                 </div>
 
-                <!-- Calibration Wizard Modal -->
+<!-- Calibration Wizard Modal -->
                 <div class="modal-overlay" id="modalUnifiedCalib">
                     <div class="modal"
                         style="width: 520px; background: #0f172a; border: 1px solid #1e293b; color: #f8fafc;">
@@ -2732,18 +3099,21 @@
         </div><!-- /main-content -->
     </div><!-- /main-container -->
 
-    <script src="js/app.js?v=2"></script>
-    <script src="js/usb_protocol.js"></script>
-    <script src="js/calibration.js"></script>
-    <script src="js/voltmeter.js?v=4"></script>
-    <script src="js/oscilloscope.js?v=5"></script>
+    <script src="js/app.js?v=7"></script>
+    <script src="js/usb_protocol.js?v=9"></script>
+<script src="js/dsp.js?v=1"></script>
+    <script src="js/calibration.js?v=8"></script>
+    <script src="js/multimeter.js?v=27"></script>
+    <script src="js/oscilloscope.js?v=21"></script>
+<script src="js/spectrum.js?v=8"></script>
     <script src="js/pwm_generator.js?v=5"></script>
-    <script src="js/signal_generator.js?v=3"></script>
-    <script src="js/comp_tester.js?v=18"></script>
+    <script src="js/signal_generator.js?v=8"></script>
+    <script src="js/comp_tester.js?v=22"></script>
     <script src="js/logger.js?v=2"></script>
-    <script src="js/freqresp.js?v=61"></script>
-    <script src="js/sdr.js?v=24"></script>
-    <script src="js/modulator.js?v=4"></script>
+    <script src="js/freqresp.js?v=71"></script>
+    <script src="js/sdr.js?v=41"></script>
+    <script src="js/sdr_scan.js?v=7"></script>
+    <script src="js/modulator.js?v=7"></script>
 
     <script>
         if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {

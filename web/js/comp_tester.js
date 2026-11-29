@@ -60,6 +60,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnTest = document.getElementById('btnCompTest');
     const btnStop = document.getElementById('btnCompStop');
     const btnSmallCap = document.getElementById('btnSmallCap');
+    const btnLcMode = document.getElementById('btnLcMode');
+    const lcKnownSel = document.getElementById('lcKnownSel');
+    const lcKnownVal = document.getElementById('lcKnownVal');
+    const lcKnownUnit = document.getElementById('lcKnownUnit');
     const statusEl = document.getElementById('compStatus');
     const resultArea = document.getElementById('compResultArea');
     const resultIcon = document.getElementById('compResultIcon');
@@ -260,12 +264,15 @@ document.addEventListener('DOMContentLoaded', () => {
             if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
             testing = true;
             lastEsrTable = null;
+            lastLcWave = null;
+            compRx = null;
             updateCompIndicator(true);
             statusEl.innerText = 'Testing...';
             statusEl.className = 'comp-status testing';
             resultArea.style.display = 'none';
             btnTest.disabled = true;
             if (btnSmallCap) btnSmallCap.disabled = true;
+            if (btnLcMode) btnLcMode.disabled = true;
             const payload = buildCompTestPayload(0);
             compLog(`[TX] CMD_COMP_TEST: mode=0 (Auto-Test), oversample=${getCompOversample()}x`, 'tx', payload);
             microTester.sendCommand(CMD_COMP_TEST, payload); // Mode = 0 (auto test)
@@ -280,6 +287,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     statusEl.className = 'comp-status error';
                     btnTest.disabled = false;
                     if (btnSmallCap) btnSmallCap.disabled = false;
+                    if (btnLcMode) btnLcMode.disabled = false;
                 }
             }, 60000);
         });
@@ -296,12 +304,15 @@ document.addEventListener('DOMContentLoaded', () => {
             if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
             testing = true;
             lastEsrTable = null;
+            lastLcWave = null;
+            compRx = null;
             updateCompIndicator(true);
             statusEl.innerText = 'Testing Small Cap...';
             statusEl.className = 'comp-status testing';
             resultArea.style.display = 'none';
             btnTest.disabled = true;
             btnSmallCap.disabled = true;
+            if (btnLcMode) btnLcMode.disabled = true;
             const payload = buildCompTestPayload(1);
             compLog(`[TX] CMD_COMP_TEST: mode=1 (Small Cap / pF Mode), oversample=${getCompOversample()}x`, 'tx', payload);
             microTester.sendCommand(CMD_COMP_TEST, payload); // Mode = 1 (small cap)
@@ -315,6 +326,95 @@ document.addEventListener('DOMContentLoaded', () => {
                     statusEl.className = 'comp-status error';
                     btnTest.disabled = false;
                     if (btnSmallCap) btnSmallCap.disabled = false;
+                    if (btnLcMode) btnLcMode.disabled = false;
+                }
+            }, 60000);
+        });
+    }
+
+    // --- LC Mode known-element selector (Auto / Known C / Known L) ---
+    if (lcKnownSel) {
+        const savedSel = localStorage.getItem('microtester_lc_known_sel');
+        if (savedSel === 'c' || savedSel === 'l' || savedSel === 'auto') lcKnownSel.value = savedSel;
+        const savedVal = localStorage.getItem('microtester_lc_known_val');
+        if (savedVal && lcKnownVal) lcKnownVal.value = savedVal;
+        const syncLcKnown = () => {
+            const sel = lcKnownSel.value;
+            localStorage.setItem('microtester_lc_known_sel', sel);
+            const show = (sel !== 'auto');
+            if (lcKnownVal) {
+                lcKnownVal.style.display = show ? '' : 'none';
+                lcKnownVal.placeholder = (sel === 'c') ? '470 (pF)' : '100 (uH)';
+            }
+            if (lcKnownUnit) {
+                lcKnownUnit.style.display = show ? '' : 'none';
+                lcKnownUnit.textContent = (sel === 'c') ? 'pF' : 'µH';
+            }
+        };
+        lcKnownSel.addEventListener('change', () => {
+            syncLcKnown();
+            if (lcKnownVal) {
+                let v = parseFloat(lcKnownVal.value);
+                if (!isNaN(v)) localStorage.setItem('microtester_lc_known_val', String(v));
+            }
+            // Live-refresh an already displayed LC result (no re-measure)
+            if (lastCompResult && lastCompResult.type === 32) displayResult(lastCompResult);
+        });
+        if (lcKnownVal) {
+            lcKnownVal.addEventListener('change', () => {
+                let v = parseFloat(lcKnownVal.value);
+                if (!isNaN(v) && v > 0) localStorage.setItem('microtester_lc_known_val', String(v));
+                if (lastCompResult && lastCompResult.type === 32) displayResult(lastCompResult);
+            });
+        }
+        syncLcKnown();
+    }
+
+    function getLcKnown() {
+        const sel = (lcKnownSel) ? lcKnownSel.value : 'auto';
+        let v = (lcKnownVal) ? parseFloat(lcKnownVal.value) : NaN;
+        if (isNaN(v) || v <= 0) v = 0;
+        return { mode: sel, value: v };
+    }
+
+    // Start test (LC Resonant Mode)
+    if (btnLcMode) {
+        btnLcMode.addEventListener('click', async () => {
+            if (!microTester.device) {
+                const ok = await microTester.connect();
+                if (!ok || !microTester.device) return alert('Connect USB first!');
+            }
+            stopActiveInstruments();
+            if (typeof window.Calibration !== 'undefined' && typeof window.Calibration.sendCompCalToFirmware === 'function') {
+                window.Calibration.sendCompCalToFirmware();
+            }
+            if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
+            testing = true;
+            lastEsrTable = null;
+            lastLcWave = null;
+            compRx = null;
+            updateCompIndicator(true);
+            statusEl.innerText = 'Testing LC tank...';
+            statusEl.className = 'comp-status testing';
+            resultArea.style.display = 'none';
+            btnTest.disabled = true;
+            if (btnSmallCap) btnSmallCap.disabled = true;
+            btnLcMode.disabled = true;
+            const known = getLcKnown();
+            const payload = buildCompTestPayload(2);
+            compLog(`[TX] CMD_COMP_TEST: mode=2 (LC Resonant, ${known.mode === 'auto' ? 'auto' : ('known ' + (known.mode === 'c' ? 'C=' + known.value + 'pF' : 'L=' + known.value + 'uH'))}), oversample=${getCompOversample()}x`, 'tx', payload);
+            microTester.sendCommand(CMD_COMP_TEST, payload); // Mode = 2 (LC resonant)
+            compTestTimeoutTimer = setTimeout(() => {
+                if (testing) {
+                    testing = false;
+                    compTestTimeoutTimer = null;
+                    updateCompIndicator(false);
+                    compLog('[TIMEOUT] LC test timed out after 60s', 'err');
+                    statusEl.innerText = 'Timeout — no response';
+                    statusEl.className = 'comp-status error';
+                    btnTest.disabled = false;
+                    if (btnSmallCap) btnSmallCap.disabled = false;
+                    btnLcMode.disabled = false;
                 }
             }, 60000);
         });
@@ -326,11 +426,14 @@ document.addEventListener('DOMContentLoaded', () => {
         microTester.sendCommand(CMD_COMP_STOP);
         testing = false;
         lastEsrTable = null;
+        lastLcWave = null;
+        compRx = null;
         updateCompIndicator(false);
         statusEl.innerText = statusText || 'Cancelled';
         statusEl.className = 'comp-status idle';
         btnTest.disabled = false;
         if (btnSmallCap) btnSmallCap.disabled = false;
+        if (btnLcMode) btnLcMode.disabled = false;
     }
 
     if (btnStop) {
@@ -350,11 +453,11 @@ document.addEventListener('DOMContentLoaded', () => {
     let lastEsrTable = null;
     let lastEsrTableTime = 0;
 
-    microTester.addDataListener((data) => {
-        if (!data || data.length < 4) return;
-        if (data[0] !== PKT_COMP_ESR_TABLE) return;
-        const pktLen = data[1] | (data[2] << 8);
-        const payload = data.slice(3, 3 + pktLen);
+    // Packet handlers. The single reassembler below dispatches every
+    // complete comp packet to one of these, wherever it sits in the byte
+    // stream (a small packet can share one 64-byte USB frame with the
+    // previous full-size packet, so packets are NOT dispatch-aligned).
+    function compHandleEsr(payload) {
         if (payload.length < 1) return;
         const n = payload[0];
         if (n < 1 || n > 4) return;
@@ -375,12 +478,79 @@ document.addEventListener('DOMContentLoaded', () => {
             lastEsrTableTime = Date.now();
             compLog(`[RX] PKT_COMP_ESR_TABLE (${rows.length} rows)`, 'rx', payload);
         }
-    });
+    }
 
     function getFreshEsrTable() {
         if (!lastEsrTable || !lastEsrTable.length) return null;
         if (Date.now() - lastEsrTableTime > 8000) { lastEsrTable = null; return null; }
         return lastEsrTable;
+    }
+
+    // LC ring waveform cache (PKT_COMP_LC_WAVE arrives before PKT_COMP_RESULT).
+    // Ungated by `testing` on purpose, like the ESR table above.
+    // Payload: [fsWaveKHz u32][f0rawHz u32][sig_x1000 u32][flags u16][rdc_x100 u32][n u16][n x sample u16]
+    let lastLcWave = null;
+    let lastLcWaveTime = 0;
+
+    function compHandleWave(payload) {
+        if (payload.length < 20) return;
+        const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const n = dv.getUint16(18, true);
+        const need = 20 + n * 2;
+        if (payload.length < need) return;
+        const samples = new Uint16Array(n);
+        for (let i = 0; i < n; i++) samples[i] = dv.getUint16(20 + i * 2, true);
+        lastLcWave = {
+            fsKHz: dv.getUint32(0, true),
+            f0raw: dv.getUint32(4, true),
+            sig_x1000: dv.getUint32(8, true),
+            flags: dv.getUint16(12, true),
+            rdc_x100: dv.getUint32(14, true),
+            n: n,
+            samples: samples
+        };
+        lastLcWaveTime = Date.now();
+        compLog(`[RX] PKT_COMP_LC_WAVE (fs=${lastLcWave.fsKHz}kS/s, f0raw=${lastLcWave.f0raw}Hz, sig=${lastLcWave.sig_x1000 / 1000} 1/s, rdc=${lastLcWave.rdc_x100 / 100}Ω, n=${n})`, 'rx');
+    }
+
+    // Byte-stream reassembler for ALL component-tester packets (same idea as
+    // the oscilloscope's). The firmware streams the ~2 KB LC wave packet in
+    // several USB writes and a small packet can share one 64-byte USB frame
+    // with the previous full-size packet, so packets are NOT dispatch
+    // aligned. Accumulate chunks and parse [type][len16] packets one after
+    // another; dispatch every complete packet to its handler.
+    let compRx = null;
+
+    microTester.addDataListener((data) => {
+        if (!data || !data.length) return;
+        let buf = data;
+        if (compRx) {
+            const merged = new Uint8Array(compRx.length + data.length);
+            merged.set(compRx);
+            merged.set(data, compRx.length);
+            buf = merged;
+            compRx = null;
+        }
+        let off = 0;
+        while (buf.length - off >= 3) {
+            const t = buf[off];
+            if (t !== PKT_COMP_RESULT && t !== PKT_COMP_ESR_TABLE && t !== PKT_COMP_LC_WAVE) break; // not ours
+            const pktLen = buf[off + 1] | (buf[off + 2] << 8);
+            if (pktLen > 4096) break;                       // corrupt header: drop the rest
+            const end = off + 3 + pktLen;
+            if (buf.length < end) { compRx = buf.slice(off); break; }  // wait for the rest
+            const payload = buf.slice(off + 3, end);
+            if (t === PKT_COMP_RESULT) compHandleResult(payload);
+            else if (t === PKT_COMP_ESR_TABLE) compHandleEsr(payload);
+            else compHandleWave(payload);
+            off = end;
+        }
+    });
+
+    function getFreshLcWave() {
+        if (!lastLcWave) return null;
+        if (Date.now() - lastLcWaveTime > 8000) { lastLcWave = null; return null; }
+        return lastLcWave;
     }
 
     function fmtEsrFreq(f) {
@@ -431,28 +601,20 @@ document.addEventListener('DOMContentLoaded', () => {
         return html;
     }
 
-    // Data listener for component test results
-    microTester.addDataListener((data) => {
+    // Result handler (dispatched by the reassembler above).
+    function compHandleResult(payload) {
         if (!testing) return;
-        if (data.length < 3) return;
-
-        const pktType = data[0];
-        const pktLen = data[1] | (data[2] << 8);
-
-        if (pktType !== PKT_COMP_RESULT) return;
-        const resultLen = Math.min(Math.max(pktLen, 18), 32);
-        if (data.length < 3 + resultLen) return;
+        if (payload.length < 16) return;
 
         if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
 
-        const payload = data.slice(3, 3 + resultLen);
-        compLog(`[RX] PKT_COMP_RESULT (${resultLen} bytes payload)`, 'rx', payload);
+        compLog(`[RX] PKT_COMP_RESULT (${payload.length} bytes payload)`, 'rx', payload);
 
         const result = parseCompResult(payload);
         const typeNames = {
             0: 'COMP_NONE', 10: 'COMP_RESISTOR', 11: 'COMP_CAPACITOR', 12: 'COMP_INDUCTOR',
             20: 'COMP_DIODE', 21: 'COMP_BJT', 22: 'COMP_MOSFET',
-            30: 'COMP_SHORT', 31: 'COMP_OPEN'
+            30: 'COMP_SHORT', 31: 'COMP_OPEN', 32: 'COMP_LC_RESONANT'
         };
         const vlossText = result.vloss ? `, vloss=${(result.vloss / 10).toFixed(1)}%` : '';
         compLog(`[PARSED] type=${result.type} (${typeNames[result.type] || 'Unknown'}), probes=[TP${result.pinA + 1}, TP${result.pinB + 1}, TP${result.pinC + 1}], val1=${result.value1}, val2=${result.value2}, val3=${result.value3}, flags=0x${result.flags.toString(16)}${vlossText}`, 'calc');
@@ -461,10 +623,11 @@ document.addEventListener('DOMContentLoaded', () => {
         updateCompIndicator(false);
         btnTest.disabled = false;
         if (btnSmallCap) btnSmallCap.disabled = false;
+        if (btnLcMode) btnLcMode.disabled = false;
 
         lastCompResult = result;
         displayResult(result);
-    });
+    }
 
     function parseCompResult(buf) {
         const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -502,6 +665,128 @@ document.addEventListener('DOMContentLoaded', () => {
         return (uH * 1000).toFixed(0) + ' nH';
     }
 
+    // --- LC resonant mode helpers -----------------------------------------
+    function lcFmtFreq(hz) {
+        if (hz >= 1000000) return (hz / 1000000).toFixed(3).replace(/\.?0+$/, '') + ' MHz';
+        if (hz >= 1000) return (hz / 1000).toFixed(2).replace(/\.?0+$/, '') + ' kHz';
+        return Math.round(hz) + ' Hz';
+    }
+
+    // Resolve the true f0 from the (possibly aliased) ring estimates.
+    // ests in Hz at fsList in kS/s ([2800, 2400, 2000]); 0 = rate not taken.
+    // Direct agreement of the rates wins. Otherwise the ring outran fs/2 and
+    // every rate saw the FOLDED frequency |f0 - k*fs|: generate the candidate
+    // set f0 = k*fs1 ± est1 (up to 12 MHz) and score each candidate against
+    // the fold distance of every other rate; the best match wins.
+    function lcResolveF0(ests, fsList) {
+        const f1Hz = ests[0];
+        if (!f1Hz) return { f0: 0, note: 'no estimate' };
+        const others = [];
+        for (let j = 1; j < fsList.length; j++) {
+            if (ests[j] > 0) others.push({ fs: fsList[j], fK: ests[j] / 1000 });
+        }
+        if (others.length === 0) return { f0: f1Hz, note: '' };
+        let agree = true, sum = f1Hz, cnt = 1;
+        for (const o of others) {
+            const d = Math.abs(o.fK * 1000 - f1Hz);
+            if (d * 100 / Math.max(f1Hz, o.fK * 1000) > 4) { agree = false; break; }
+            sum += o.fK * 1000;
+            cnt++;
+        }
+        if (agree) return { f0: Math.round(sum / cnt), note: '' };
+
+        const f1k = f1Hz / 1000;
+        const FMAX = 12000; // kHz
+        let best = null;
+        for (let k = 0; k * fsList[0] <= FMAX + fsList[0]; k++) {
+            for (const s of [1, -1]) {
+                const cand = k * fsList[0] + s * f1k; // kHz
+                if (cand <= 0 || cand > FMAX) continue;
+                let err = 0, n = 0;
+                for (const o of others) {
+                    const rr = cand % o.fs;
+                    const d = Math.min(rr, o.fs - rr); // fold distance at that rate
+                    err += Math.abs(d - o.fK) / o.fK;
+                    n++;
+                }
+                err /= n;
+                if (!best || err < best.err - 1e-9) best = { cand, err };
+            }
+        }
+        if (best && best.err < 0.15) {
+            return { f0: Math.round(best.cand * 1000), note: 'HF: true f0 resolved from 3 sample rates (alias method)' };
+        }
+        return { f0: f1Hz, note: 'HF: alias unresolved — folded estimate shown' };
+    }
+
+    // Ring capture as a min/max-bucket band (the ring oscillates around the
+    // floating common mode ~VCC/2; the ADC sees the full damped sine).
+    function buildRingWaveSvg(samples, fsKHz, f0Hz) {
+        const n = samples.length;
+        if (n < 16) return '';
+        const W = 320, H = 96, PAD = 3;
+        const buckets = Math.min(220, n);
+        let min = 65535, max = 0;
+        for (let i = 0; i < n; i++) {
+            if (samples[i] < min) min = samples[i];
+            if (samples[i] > max) max = samples[i];
+        }
+        if (max <= min) return '';
+        const range = max - min;
+        const tops = [], bots = [];
+        for (let b = 0; b < buckets; b++) {
+            const i0 = Math.floor(b * n / buckets);
+            const i1 = Math.max(i0 + 1, Math.floor((b + 1) * n / buckets));
+            let bmin = 65535, bmax = 0;
+            for (let i = i0; i < i1; i++) {
+                if (samples[i] < bmin) bmin = samples[i];
+                if (samples[i] > bmax) bmax = samples[i];
+            }
+            const x = (b / (buckets - 1)) * (W - 2 * PAD) + PAD;
+            tops.push(x.toFixed(1) + ',' + (PAD + (max - bmax) / range * (H - 2 * PAD)).toFixed(1));
+            bots.push(x.toFixed(1) + ',' + (PAD + (max - bmin) / range * (H - 2 * PAD)).toFixed(1));
+        }
+        const windowUs = n / fsKHz;
+        const wStr = (windowUs >= 1000) ? (windowUs / 1000).toFixed(1) + ' ms' : windowUs.toFixed(0) + ' µs';
+        const fStr = f0Hz ? ' · f₀ ≈ ' + lcFmtFreq(f0Hz) : '';
+        return `<div style="margin-top: 6px;">
+            <svg viewBox="0 0 ${W} ${H}" style="width: 100%; max-width: 460px; height: auto; background: rgba(15,23,42,0.6); border: 1px solid #334155; border-radius: 6px;">
+                <polygon points="${tops.join(' ')} ${bots.slice().reverse().join(' ')}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="0.8"/>
+                <text x="${W - 4}" y="${H - 5}" fill="#64748b" font-size="9" text-anchor="end">${n} samples @ ${fsKHz} kS/s · window ${wStr}${fStr}</text>
+            </svg></div>`;
+    }
+
+    // Parallel tank schematic: coil and capacitor in parallel between the two
+    // probe nodes.
+    function buildTankDiagram(pinA, pinB, f0Str, lStr, cStr) {
+        const probeNames = ['TP1 (PA7)', 'TP2 (PA6)', 'TP3 (PA5)'];
+        return `<svg viewBox="0 0 220 110" class="comp-schematic">
+            <!-- left terminal + split -->
+            <circle cx="14" cy="55" r="4" fill="#38bdf8"/>
+            <line x1="14" y1="55" x2="40" y2="55" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="40" y1="30" x2="40" y2="80" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="40" y1="30" x2="60" y2="30" stroke="#38bdf8" stroke-width="2.5"/>
+            <line x1="40" y1="80" x2="80" y2="80" stroke="#38bdf8" stroke-width="2.5"/>
+            <!-- coil branch (top) -->
+            <path d="M60 30 C60 12, 80 12, 80 30 C80 12, 100 12, 100 30 C100 12, 120 12, 120 30 C120 12, 140 12, 140 30" fill="none" stroke="#38bdf8" stroke-width="2.5"/>
+            <line x1="140" y1="30" x2="180" y2="30" stroke="#38bdf8" stroke-width="2.5"/>
+            <!-- capacitor branch (bottom) -->
+            <line x1="80" y1="80" x2="100" y2="80" stroke="#38bdf8" stroke-width="2.5"/>
+            <line x1="100" y1="68" x2="100" y2="92" stroke="#38bdf8" stroke-width="3"/>
+            <line x1="120" y1="68" x2="120" y2="92" stroke="#38bdf8" stroke-width="3"/>
+            <line x1="120" y1="80" x2="180" y2="80" stroke="#38bdf8" stroke-width="2.5"/>
+            <!-- right terminal + join -->
+            <line x1="180" y1="30" x2="180" y2="80" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="180" y1="55" x2="206" y2="55" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
+            <circle cx="206" cy="55" r="4" fill="#38bdf8"/>
+            <text x="5" y="14" fill="#f8fafc" font-size="11" font-weight="bold" text-anchor="start">${probeNames[pinA]}</text>
+            <text x="215" y="14" fill="#f8fafc" font-size="11" font-weight="bold" text-anchor="end">${probeNames[pinB]}</text>
+            <text x="110" y="57" fill="#38bdf8" font-size="12" font-weight="bold" text-anchor="middle">${f0Str}</text>
+            <text x="100" y="8" fill="#38bdf8" font-size="10" text-anchor="middle">${lStr}</text>
+            <text x="110" y="105" fill="#38bdf8" font-size="10" text-anchor="middle">${cStr}</text>
+        </svg>`;
+    }
+
     function displayResult(r) {
         resultArea.style.display = 'block';
         let icon = '', typeName = '', value = '', secondary = '', pinout = '', probeMap = '';
@@ -525,7 +810,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Firmware already computed exact resistance with calibrated RL/RH from MCU RAM
                 const r1 = Math.max(0, r.value1 - rOffset);
 
-                if (r.value2 > 0) {
+                // Below 1 ohm (on top of the lead resistance) it is not a
+                // resistor but a short - the probes are shorted or the part is
+                // a piece of wire. The RAW value is shown there, so the user
+                // sees the resistance of the short itself (e.g. 3.6 ohm of
+                // probe leads).
+                if (r1 < 100) {
+                    icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#f59e0b" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
+                    typeName = 'Short Circuit';
+                    value = formatResistance(r.value1);
+                    statusEl.innerText = 'Short detected';
+                    statusEl.className = 'comp-status warning';
+                } else if (r.value2 > 0) {
                     const r2 = Math.max(0, r.value2 - rOffset);
 
                     typeName = 'Dual Resistors';
@@ -537,8 +833,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     value = formatResistance(r1);
                     probeMap = `${probeLabels[r.pinA]} ⟷ ${probeLabels[r.pinB]}`;
                 }
-                statusEl.innerText = 'Component identified';
-                statusEl.className = 'comp-status success';
+                if (r1 >= 100) {
+                    statusEl.innerText = 'Component identified';
+                    statusEl.className = 'comp-status success';
+                }
                 break;
             case 11: // COMP_CAPACITOR
                 icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#38bdf8" stroke-width="2"><line x1="3" y1="12" x2="10" y2="12"/><line x1="10" y1="5" x2="10" y2="19" stroke-width="3"/><line x1="14" y1="5" x2="14" y2="19" stroke-width="3"/><line x1="14" y1="12" x2="21" y2="12"/></svg>`;
@@ -672,7 +970,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 break;
             case 21: // COMP_BJT
                 const isNPN = r.flags & 0x01;
-                const iceo = r.flags >> 4;
+                // ICEO (uA): the current firmware carries it in value3. Older
+                // firmware packed it into the upper bits of `flags`, where it
+                // collided with FLAG_ENHANCEMENT / FLAG_POLARIZED - fall back
+                // to that layout when it is unmistakably present.
+                const iceo = (r.value3 > 0) ? r.value3
+                            : ((r.flags & 0xFFF0) !== 0 ? (r.flags >> 4) : 0);
                 const vbe = r.value2 & 0xFFFF;
                 const cob = r.value2 >>> 16;
                 icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#38bdf8" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="3" y1="12" x2="9" y2="12"/><line x1="9" y1="7" x2="9" y2="17" stroke-width="3"/><line x1="9" y1="9" x2="16" y2="5"/><line x1="9" y1="15" x2="16" y2="19"/></svg>`;
@@ -737,12 +1040,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#f59e0b" stroke-width="2"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
                 typeName = 'Short Circuit';
                 {
-                    const rShort = Math.max(0, r.value1 - (window.Calibration?.compOffsetR || 0));
-                    if (rShort > 0) {
-                        value = formatResistance(rShort);
-                    } else {
-                        value = '< 0.1 Ω';
-                    }
+                    // The RAW measured value is shown here: it is the resistance
+                    // of the short itself, probe leads included (e.g. 3.6 Ω).
+                    value = (r.value1 > 0) ? formatResistance(r.value1) : '< 0.1 Ω';
                 }
                 probeMap = `${probeLabels[r.pinA]} ⟷ ${probeLabels[r.pinB]}`;
                 statusEl.innerText = 'Short detected';
@@ -755,6 +1055,88 @@ document.addEventListener('DOMContentLoaded', () => {
                 statusEl.innerText = 'Open circuit';
                 statusEl.className = 'comp-status warning';
                 break;
+            case 32: { // COMP_LC_RESONANT
+                icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#38bdf8" stroke-width="2"><path d="M3 7c1.5 0 1.5 3 3 3s1.5-3 3-3 1.5 3 3 3 1.5-3 3-3 1.5 3 3 3 1.5-3 3-3" transform="translate(0,3)"/><line x1="9" y1="16" x2="9" y2="20"/><line x1="15" y1="16" x2="15" y2="20"/><line x1="7" y1="18" x2="17" y2="18"/></svg>`;
+                typeName = 'LC Resonant Tank';
+
+                let wave = getFreshLcWave();
+                if (wave) r._lcv = wave;           // remember for later re-renders
+                else wave = r._lcv || null;
+                const known = getLcKnown();
+                const fsWave = (wave && wave.fsKHz) ? wave.fsKHz : 2800;
+
+                // f0: slow captures are sub-Nyquist by construction; fast
+                // captures may fold when the ring outruns fs/2 (LC_FLAG_ALIAS).
+                let f0 = 0, f0note = '';
+                if (fsWave !== 2800) {
+                    f0 = r.value1;
+                } else {
+                    const res = lcResolveF0([r.value1, r.value2, r.value3], [2800, 2400, 2000]);
+                    f0 = res.f0;
+                    f0note = res.note;
+                }
+                value = (f0 > 0) ? `f₀ = ${lcFmtFreq(f0)}` : 'no ring';
+
+                // Solve the unknown element(s)
+                const omega = 2 * Math.PI * f0;
+                const sig = wave ? wave.sig_x1000 / 1000 : 0;
+                const rdc = wave ? wave.rdc_x100 / 100 : 0;
+                let lH = null, cF = null, solveNote = '';
+                if (f0 > 0 && known.mode === 'c' && known.value > 0) {
+                    cF = known.value * 1e-12;
+                    lH = 1 / (omega * omega * cF);
+                } else if (f0 > 0 && known.mode === 'l' && known.value > 0) {
+                    lH = known.value * 1e-6;
+                    cF = 1 / (omega * omega * lH);
+                } else if (f0 > 0 && sig > 0 && rdc > 0 && rdc < 5000) {
+                    // Auto: the released tank decays with sigma = Rdc/(2L),
+                    // which yields L without knowing C in advance.
+                    lH = rdc / (2 * sig);
+                    cF = 1 / (omega * omega * lH);
+                    solveNote = 'auto: L from Rdc + ring damping';
+                }
+
+                const parts = [];
+                r._lc = { f0: f0, lH: lH, cF: cF };  // for the schematic below
+                if (lH !== null && isFinite(lH) && lH > 0) {
+                    parts.push(`L = ${formatInductance(lH * 1e6)}${known.mode === 'c' ? ' (from C)' : ''}`);
+                }
+                if (cF !== null && isFinite(cF) && cF > 0) {
+                    let cStr = formatCapacitance(cF * 1e12);
+                    if (known.mode === 'l' && cF < 500e-12) {
+                        const cStray = Math.max(0, cF - 25e-12);
+                        cStr += ` <span style="color:#94a3b8;">(incl. ~25 pF probe stray → ~${formatCapacitance(cStray * 1e12)})</span>`;
+                    }
+                    parts.push(`C = ${cStr}${known.mode === 'l' ? ' (from L)' : ''}`);
+                }
+                if (sig > 0 && f0 > 0) {
+                    const q = Math.PI * f0 / sig;
+                    parts.push(`Q ≈ ${(q >= 100) ? '≥100' : (q < 0.1 ? '<0.1' : q.toFixed(1))}`);
+                }
+                if (rdc > 0) parts.push(`R_dc = ${rdc >= 100 ? rdc.toFixed(1) : rdc.toFixed(2)} Ω`);
+                if (lH !== null && cF !== null && lH > 0 && cF > 0) {
+                    parts.push(`Z₀ ≈ ${formatResistance(Math.sqrt(lH / cF) * 100)}`);
+                }
+                if (f0 > 0 && lH === null) {
+                    parts.push(`<span style="color:#fbbf24;">enter a Known C or L to solve the element${(sig > 0 && rdc > 0) ? ' (auto solve needs R_dc &lt; 5 kΩ)' : ''}</span>`);
+                }
+                const badges = [];
+                if (r.flags & 0x01) badges.push('damping measured');
+                if (r.flags & 0x02) badges.push('HF alias');
+                if (r.flags & 0x04) badges.push('weak ring');
+                if (r.flags & 0x08) badges.push('ring hits clamp');
+                if (badges.length) parts.push(`<span style="color:#94a3b8;">${badges.join(' · ')}</span>`);
+                if (f0note) parts.push(`<span style="color:#94a3b8;">${f0note}</span>`);
+                if (solveNote) parts.push(`<span style="color:#94a3b8;">${solveNote}</span>`);
+                if (fsWave !== 2800) parts.push(`<span style="color:#94a3b8;">slow ring @ ${fsWave} kS/s</span>`);
+                secondary = parts.join('  |  ');
+                if (wave && f0 > 0) secondary += buildRingWaveSvg(wave.samples, wave.fsKHz, f0);
+
+                probeMap = `${probeLabels[r.pinA]} ⟷ ${probeLabels[r.pinB]} (L‖C)`;
+                statusEl.innerText = 'LC tank measured';
+                statusEl.className = 'comp-status success';
+                break;
+            }
             default:
                 icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#ef4444" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`;
                 typeName = `Unknown (type ${r.type})`;
@@ -800,6 +1182,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 const isPch = (r.flags & 0x08) !== 0;
                 const isEnhancement = (r.flags & 0x10) !== 0;
                 resultPinout.innerHTML = buildMOSFETDiagram(isPch, isEnhancement, r.pinA, r.pinB, r.pinC);
+                resultPinout.style.display = 'block';
+            } else if (r.type === 32) { // LC resonant tank
+                const lc = r._lc || { f0: 0, lH: null, cF: null };
+                resultPinout.innerHTML = buildTankDiagram(
+                    r.pinA, r.pinB,
+                    lc.f0 ? 'f₀ ' + lcFmtFreq(lc.f0) : 'tank',
+                    lc.lH && isFinite(lc.lH) && lc.lH > 0 ? formatInductance(lc.lH * 1e6) : 'L',
+                    lc.cF && isFinite(lc.cF) && lc.cF > 0 ? formatCapacitance(lc.cF * 1e12) : 'C'
+                );
                 resultPinout.style.display = 'block';
             } else {
                 resultPinout.style.display = 'none';

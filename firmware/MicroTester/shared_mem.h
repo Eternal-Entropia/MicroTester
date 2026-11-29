@@ -34,6 +34,9 @@ union SharedMemoryPool {
     uint8_t raw[SHARED_MEM_POOL_SIZE];
 };
 
-extern union SharedMemoryPool g_sharedMem;
+// Single 4-byte aligned 48 KB pool, defined here so this header is the only
+// place that describes the shared memory. `weak` lets the linker keep ONE
+// instance although the header is included by several translation units.
+union SharedMemoryPool g_sharedMem __attribute__((weak, aligned(4)));
 
 #endif // SHARED_MEM_H

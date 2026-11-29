@@ -1,7 +1,8 @@
 // ============================================================
 // [PWM Generator] — вкладка "PWM" (панель #panel-siggen)
 // Hardware-timer PWM output: frequency / duty control.
-// (ранее файл назывался siggen.js — переименован для ясности)
+// (ранее файл назывался siggen.js — переименован для ясности; старые
+//  дубликаты siggen.js и pwmdac.js удалены как мёртвый код)
 // ============================================================
 
 // Signal Generator / PWM Controller for MicroTester

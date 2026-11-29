@@ -2,7 +2,8 @@
 // [Signal Generator] — вкладка "Signal Generator" (панель #panel-pwmdac)
 // 2nd-Order Sigma-Delta DAC waveform output on PB5 @ 42 MHz SPI+DMA
 // (sine / saw / triangle / square / DC / noise).
-// (ранее файл назывался pwmdac.js — переименован для ясности)
+// (ранее файл назывался pwmdac.js — переименован для ясности; старые
+//  дубликаты siggen.js и pwmdac.js удалены как мёртвый код)
 // ============================================================
 
 // DAC & 2nd-Order Sigma-Delta (Σ-Δ) DAC Controller for MicroTester (42 MHz SPI+DMA)
@@ -15,6 +16,40 @@ document.addEventListener('DOMContentLoaded', () => {
     const cfgPwmDacDuty = document.getElementById('cfgPwmDacDuty');
     const cfgPwmDacDutyRange = document.getElementById('cfgPwmDacDutyRange');
     const cfgPwmDacPin = document.getElementById('cfgPwmDacPin');
+    const cfgSdAmplitude = document.getElementById('cfgSdAmplitude');
+    const lblSdAmplitude = document.getElementById('lblSdAmplitude');
+    const cfgSdOrder = document.getElementById('cfgSdOrder');
+    // Noise colours are selected directly in the waveform dropdown.
+    const NOISE_MODES = {
+        'sd_noise': 'white',
+        'sd_noise_pink': 'pink',
+        'sd_noise_brown': 'brown',
+        'sd_noise_blue': 'blue',
+        'sd_noise_violet': 'violet'
+    };
+    function isNoiseMode(mode) {
+        return Object.prototype.hasOwnProperty.call(NOISE_MODES, mode);
+    }
+    function noiseColorOfMode(mode) {
+        return NOISE_MODES[mode] || 'white';
+    }
+
+    function getSdAmplitude() {
+        let a = (parseInt(cfgSdAmplitude && cfgSdAmplitude.value, 10) || 75) / 100;
+        const order = parseInt(cfgSdOrder && cfgSdOrder.value, 10) || 2;
+        if (order === 3) a = Math.min(a, 0.50); // 3rd order 1-bit is unstable above ~0.5
+        if (order === 1) a = Math.min(a, 0.80);
+        return Math.max(0.05, Math.min(0.85, a));
+    }
+    function getSdOrder() {
+        return Math.max(1, Math.min(3, parseInt(cfgSdOrder && cfgSdOrder.value, 10) || 2));
+    }
+    function updateSdModLabel() {
+        if (!lblSdAmplitude) return;
+        const a = getSdAmplitude();
+        const forced = (getSdOrder() === 3 && (parseInt(cfgSdAmplitude && cfgSdAmplitude.value, 10) || 75) > 50);
+        lblSdAmplitude.innerText = `${Math.round(a * 100)} % (${a.toFixed(2)} FS)${forced ? ' — capped for 3rd order' : ''}`;
+    }
 
     const btnPwmDacStart = document.getElementById('btnPwmDacStart');
     const btnPwmDacStop = document.getElementById('btnPwmDacStop');
@@ -73,6 +108,72 @@ document.addEventListener('DOMContentLoaded', () => {
         return sdPrng(n) * 2 - 1; // [-1,1]
     }
 
+    // Coloured noise, generated deterministically from the bit index so the
+    // pre-roll / fixed-point iteration always sees the exact same sequence.
+    function buildColouredNoise(nSamples, freqHz, color, bitRate) {
+        const out = new Float32Array(nSamples);
+        const hold = Math.max(1, Math.round((bitRate || 42000000) / Math.max(1, freqHz)));
+        const whiteAt = (i) => sdPrng(Math.floor(i / hold)) * 2 - 1;
+
+        // Pink: Paul Kellet's 1/f approximation (7 one-pole sections).
+        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+        // Brown: leaky integrator; Blue/Violet: first/second difference.
+        let brown = 0, dc = 0, prevW = 0, prevPrevW = 0;
+
+        for (let i = 0; i < nSamples; i++) {
+            const w = whiteAt(i);
+            let v;
+            switch (color) {
+                case 'pink': {
+                    b0 = 0.99886 * b0 + w * 0.0555179;
+                    b1 = 0.99332 * b1 + w * 0.0750759;
+                    b2 = 0.96900 * b2 + w * 0.1538520;
+                    b3 = 0.86650 * b3 + w * 0.3104856;
+                    b4 = 0.55000 * b4 + w * 0.5329522;
+                    b5 = -0.7616 * b5 - w * 0.0168980;
+                    v = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+                    b6 = w * 0.115926;
+                    break;
+                }
+                case 'brown':
+                    brown = (brown + 0.02 * w) / 1.02;
+                    v = brown * 3.5;
+                    break;
+                case 'blue':
+                    v = w - prevW;
+                    break;
+                case 'violet':
+                    v = w - 2 * prevW + prevPrevW;
+                    break;
+                case 'white':
+                default:
+                    v = w;
+                    break;
+            }
+            prevPrevW = prevW;
+            prevW = w;
+            // Remove the slow DC drift of integrated colours.
+            if (color === 'brown' || color === 'pink') {
+                dc += (v - dc) * 0.001;
+                v -= dc;
+            }
+            out[i] = v;
+        }
+
+        // Normalise to a common peak so the amplitude slider behaves the same
+        // for every colour.
+        let peak = 0;
+        for (let i = 0; i < nSamples; i++) {
+            const a = Math.abs(out[i]);
+            if (a > peak) peak = a;
+        }
+        if (peak > 0) {
+            const k = 0.95 / peak;
+            for (let i = 0; i < nSamples; i++) out[i] *= k;
+        }
+        return out;
+    }
+
     function getSdMaxBytes() {
         const isOscActive = !!(window.oscState && window.oscState.running);
         return isOscActive ? 12000 : 48000;
@@ -95,7 +196,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return { prescalerExp: exp, bitRate, minFreq, actual };
     }
 
-    function generateSigmaDeltaBitstream(mode, freqHz, dutyPct = 50) {
+    function generateSigmaDeltaBitstream(mode, freqHz, dutyPct = 50, amplitude = 0.75, order = 2, noiseColor = 'white') {
         const { prescalerExp, bitRate } = pickSdParams(freqHz);
         const SPI_FREQ = bitRate; // chosen SPI bit rate
         const MAX_BYTES = getSdMaxBytes();   // 48 KB buffer alone or 12 KB in dual mode
@@ -140,68 +241,65 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let totalBits = numBytes * 8;
         const buffer = new Uint8Array(numBytes);
+        const noiseBuf = isNoiseMode(mode)
+            ? buildColouredNoise(totalBits, freqHz, noiseColor, bitRate)
+            : null;
 
-        let integ1 = 0.0;
-        let integ2 = 0.0;
-        let y_prev = 0.0;
+        // The buffer already contains an INTEGER number of waveform cycles
+        // (numCycles above), so the ideal waveform phase at the end equals the
+        // phase at the start. The remaining source of a click at the DMA wrap
+        // is the sigma-delta modulator state: integrators/y_prev must repeat.
+        // Same amplitude for pre-roll and recording, then iterate to a fixed
+        // point of the modulator state (like the firmware's exact sine path).
+        const SD_AMP = Math.max(0.05, Math.min(0.85, amplitude));
+        const SD_ORDER = Math.max(1, Math.min(3, order | 0));
+        const clampIntegrator = (v) => Math.max(-8.0, Math.min(8.0, v)); // runaway guard
 
-        // BUG FIX 2: State Warm-up (Pre-roll).
-        // Run the modulator for one full buffer length WITHOUT saving bits to let the 
-        // 2nd-order chaotic state variables reach a steady-state limit cycle.
-        // This eliminates the audible click/glitch at the DMA wrap-around point!
-        for (let i = 0; i < totalBits; i++) {
+        function waveValue(i) {
+            if (isNoiseMode(mode)) return noiseBuf ? noiseBuf[i] : sdNoiseVal(sdNoiseStepIndex(i, freqHz)) * 0.6;
             const phase = (i / totalBits) * numCycles;
             const normPhase = phase % 1.0;
-            let normVal = 0.0;
             switch (mode) {
-                case 'sd_sine': normVal = Math.sin(2 * Math.PI * normPhase); break;
-                case 'sd_saw': normVal = 2.0 * normPhase - 1.0; break;
-                case 'sd_tri': normVal = (normPhase < 0.5) ? (4.0 * normPhase - 1.0) : (3.0 - 4.0 * normPhase); break;
-                case 'sd_square': normVal = (normPhase < (dutyPct / 100.0)) ? 1.0 : -1.0; break; // BUG FIX 3: 1.0 amplitude
-                case 'sd_dc': normVal = (dutyPct / 100.0) * 2.0 - 1.0; break; // BUG FIX 3: 2.0 multiplier
-                case 'sd_noise': normVal = sdNoiseVal(sdNoiseStepIndex(i, freqHz)) * 0.6; break;
-                default: normVal = Math.sin(2 * Math.PI * normPhase); break;
+                case 'sd_sine': return Math.sin(2 * Math.PI * normPhase);
+                case 'sd_saw': return 2.0 * normPhase - 1.0;
+                case 'sd_tri': return (normPhase < 0.5) ? (4.0 * normPhase - 1.0) : (3.0 - 4.0 * normPhase);
+                case 'sd_square': return (normPhase < (dutyPct / 100.0)) ? 1.0 : -1.0;
+                case 'sd_dc': return (dutyPct / 100.0) * 2.0 - 1.0;
+                default: return Math.sin(2 * Math.PI * normPhase);
             }
-            const x = normVal * 0.88;
-            integ1 += x - y_prev;
-            integ2 += integ1 - y_prev;
-            y_prev = (integ2 >= 0) ? 1.0 : -1.0;
         }
 
-        // Main generation loop
-        for (let i = 0; i < totalBits; i++) {
-            const phase = (i / totalBits) * numCycles;
-            const normPhase = phase % 1.0;
-            let normVal = 0.0;
-
-            switch (mode) {
-                case 'sd_sine': normVal = Math.sin(2 * Math.PI * normPhase); break;
-                case 'sd_saw': normVal = 2.0 * normPhase - 1.0; break;
-                case 'sd_tri': normVal = (normPhase < 0.5) ? (4.0 * normPhase - 1.0) : (3.0 - 4.0 * normPhase); break;
-                case 'sd_square': normVal = (normPhase < (dutyPct / 100.0)) ? 1.0 : -1.0; break;
-                case 'sd_dc': normVal = (dutyPct / 100.0) * 2.0 - 1.0; break;
-                case 'sd_noise': normVal = sdNoiseVal(sdNoiseStepIndex(i, freqHz)) * 0.6; break;
-                default: normVal = Math.sin(2 * Math.PI * normPhase); break;
+        function runPass(st, record) {
+            let i1 = st.i1, i2 = st.i2, i3 = st.i3, yp = st.yp;
+            if (record) buffer.fill(0);
+            for (let i = 0; i < totalBits; i++) {
+                const x = waveValue(i) * SD_AMP;
+                i1 = clampIntegrator(i1 + x - yp);
+                let s = i1;
+                if (SD_ORDER >= 2) {
+                    i2 = clampIntegrator(i2 + i1 - yp);
+                    s = i2;
+                }
+                if (SD_ORDER >= 3) {
+                    i3 = clampIntegrator(i3 + i2 - yp);
+                    s = i3;
+                }
+                const bit = (s >= 0) ? 1 : 0;
+                yp = bit ? 1.0 : -1.0;
+                if (record && bit) buffer[i >> 3] |= (1 << (7 - (i & 7))); // MSB first
             }
+            return { i1, i2, i3, yp };
+        }
 
-            // Scale to prevent second-order modulator overflow saturation
-            // Max stable amplitude for 2nd order BW modulator is ~0.75
-            const x = normVal * 0.75;
-
-            // 2nd-Order Error Diffusion / Sigma-Delta Equations
-            const diff1 = x - y_prev;
-            integ1 += diff1;
-            const diff2 = integ1 - y_prev;
-            integ2 += diff2;
-
-            const bit = (integ2 >= 0) ? 1 : 0;
-            y_prev = (bit === 1) ? 1.0 : -1.0;
-
-            const byteIdx = Math.floor(i / 8);
-            const bitIdx = 7 - (i % 8); // MSB First
-            if (bit) {
-                buffer[byteIdx] |= (1 << bitIdx);
-            }
+        // Pre-roll with the production amplitude, then iterate to a fixed point
+        // so the modulator state at the DMA wrap matches the start.
+        let sdState = runPass({ i1: 0, i2: 0, i3: 0, yp: 0 }, false);
+        for (let iter = 0; iter < 6; iter++) {
+            const next = runPass(sdState, true); // (re)record the whole buffer
+            const delta = Math.abs(next.i1 - sdState.i1) + Math.abs(next.i2 - sdState.i2)
+                + Math.abs(next.i3 - sdState.i3) + (next.yp === sdState.yp ? 0 : 2);
+            sdState = next;
+            if (delta < 1e-3) break; // start state == end state -> seamless wrap
         }
 
         const actualFreq = (SPI_FREQ * numCycles) / totalBits;
@@ -213,7 +311,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const mode = cfgPwmDacWaveform?.value || 'sd_sine';
         const isSigmaDelta = mode.startsWith('sd_');
         let freq = Math.max(1, Math.min(1000000, parseInt(cfgPwmDacFreq?.value || '1000')));
-        const isNoise = (mode === 'sd_noise');
+        const isNoise = isNoiseMode(mode);
         if (isNoise && freq < 100000) {
             freq = 100000;
             if (cfgPwmDacFreq) cfgPwmDacFreq.value = freq;
@@ -301,9 +399,10 @@ document.addEventListener('DOMContentLoaded', () => {
             else if (mode === 'sd_tri') waveformName = 'TRIANGLE';
             else if (mode === 'sd_square') waveformName = 'SQUARE WAVE';
             else if (mode === 'sd_dc') waveformName = `DC VOLTAGE (${(3.3 * duty / 100).toFixed(2)}V)`;
-            else if (mode === 'sd_noise') waveformName = 'WHITE NOISE (UNIFORM)';
+            else if (isNoiseMode(mode)) waveformName = `${noiseColorOfMode(mode).toUpperCase()} NOISE`;
 
             const points = 300;
+            let previewNoise = null, previewColor = null;
             ctx.beginPath();
             for (let i = 0; i <= points; i++) {
                 const px = (i / points) * w;
@@ -316,7 +415,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 else if (mode === 'sd_tri') val = (normPhase < 0.5) ? (4.0 * normPhase - 1.0) : (3.0 - 4.0 * normPhase);
                 else if (mode === 'sd_square' || mode === '0') val = (normPhase < (duty / 100.0)) ? 1.0 : -1.0;
                 else if (mode === 'sd_dc' || mode === '2') val = (duty / 100.0) * 2.0 - 1.0;
-                else if (mode === 'sd_noise') val = sdNoiseVal(i) * 0.6;
+                else if (isNoiseMode(mode)) {
+                    const color = noiseColorOfMode(mode);
+                    if (!previewNoise || previewColor !== color) {
+                        previewNoise = buildColouredNoise(points + 1, freq, color, 1000000);
+                        previewColor = color;
+                    }
+                    val = previewNoise[i] || 0;
+                }
                 else val = (normPhase < (duty / 100.0)) ? 1.0 : -1.0;
 
                 const py = yMid - val * yAmp;
@@ -364,11 +470,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (pwmDacIndicator) pwmDacIndicator.classList.remove('active');
 
         if (isSigmaDelta) {
-            const isNoise = (mode === 'sd_noise');
+            const isNoise = isNoiseMode(mode);
             let freq = Math.max(1, Math.min(42000000, parseInt(cfgPwmDacFreq?.value || '1000')));
             if (isNoise && freq < 100000) freq = 100000;
             const duty = parseInt(cfgPwmDacDuty?.value || '50');
-            const { buffer, numBytes, prescalerExp, actualFreq } = generateSigmaDeltaBitstream(mode, freq, duty);
+            const { buffer, numBytes, prescalerExp, actualFreq } = generateSigmaDeltaBitstream(
+                mode, freq, duty, getSdAmplitude(), getSdOrder(), noiseColorOfMode(mode));
 
             // Chunk transfer over WebUSB
             const pinSelect = document.getElementById('cfgPwmDacPin');
@@ -519,6 +626,14 @@ document.addEventListener('DOMContentLoaded', () => {
             updateCalculationsAndPreview();
             debouncedPwmDacStart();
         });
+    }
+
+    if (cfgSdAmplitude) {
+        cfgSdAmplitude.addEventListener('input', () => { updateSdModLabel(); });
+        cfgSdAmplitude.addEventListener('change', () => { updateSdModLabel(); debouncedPwmDacStart(); });
+    }
+    if (cfgSdOrder) {
+        cfgSdOrder.addEventListener('change', () => { updateSdModLabel(); debouncedPwmDacStart(); });
     }
 
     if (cfgPwmDacPin) {
@@ -872,6 +987,7 @@ document.addEventListener('DOMContentLoaded', () => {
     document.addEventListener('touchend', () => { isKnobDragging = false; isDutyKnobDragging = false; });
 
     // Initial render
+    updateSdModLabel();
     updateCalculationsAndPreview();
     setTimeout(updateCalculationsAndPreview, 50);
     setTimeout(updateCalculationsAndPreview, 200);

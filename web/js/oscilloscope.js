@@ -24,6 +24,10 @@
         vRef: 3.3,
         adcRes: 4095,         // 12-bit resolution
         divider: 1.0,
+        dividerOff: 11.0,     // Hi-Z ratio of the selected range
+        dividerOn: 21.0,      // bias-driven ratio of the selected range
+        vzOn: 0,             // bias zero at the ADC pin (V), for range overrides
+        rangeOverride: false, // ±300V: use the selected ratio, not the 11x/21x slots
         biasEnabled: true,
         autoPolarity: false,   // ±30V Auto-Polarity mode: switch bias automatically
         autoBiasVotes: 0,      // consecutive frames voting for a bias switch
@@ -35,7 +39,11 @@
         timePerDiv: 0.002,    // seconds per division (2ms default)
         voltsPerDiv: 5.0,     // volts per division
         yOffset: 0,           // vertical offset in divisions
-        zeroOffset: parseFloat(localStorage.getItem('microtester_osc_zero_offset')) || 0.0,
+        // NOTE: the per-channel zero offset lives in
+        // window.Calibration.zeroOffsets[] / .biasOffsets[] and is applied in
+        // Calibration.calculateVolts(). The old 'microtester_osc_zero_offset'
+        // localStorage key was read here but never written, so this field was
+        // always 0 and unused.
 
         // Trigger
         triggerMode: 'auto', // auto, normal, single
@@ -50,6 +58,7 @@
         currentFrame: null,
         isEts: false,          // true when equivalent-time sampling is active
         reqSamplesSent: 0,     // reqSamples sent to firmware (for decimation time base)
+    oscBuckets: 800,       // min/max pairs per frame (the "AC chunk" setting)
 
         // Auto Aliasing (undersampling heterodyne): sampler is the mixer, LO = Fs.
         // Carrier is solved on the host from aliases at several rates (sine ≤ ~12 MHz).
@@ -101,7 +110,7 @@
         0.01, 0.02, 0.05,
         0.1, 0.2, 0.5
     ];
-    const VOLT_DIVS = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0];
+    const VOLT_DIVS = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
 
     // ======================== Helpers ========================
     function formatTime(seconds) {
@@ -129,7 +138,18 @@
             }
 
             if (window.Calibration) {
-                return window.Calibration.calculateVolts(oscState.biasEnabled, ch, raw, oscState.resolution, oscState.divider, freqComp)
+                // Explicit range ratio for ±300 V; the shared 11x/21x
+                // calibration arrays only describe the ±30 V hardware.
+                let zeroOverride = null;
+                if (oscState.rangeOverride && oscState.biasEnabled && oscState.vzOn) {
+                    const calibrated = window.Calibration.biasOffsets && window.Calibration.biasOffsets[ch];
+                    if (!(calibrated > 0)) zeroOverride = oscState.vzOn;
+                }
+                const rangeDiv = oscState.rangeOverride
+                    ? (oscState.biasEnabled ? oscState.dividerOn : oscState.dividerOff)
+                    : null;
+                return window.Calibration.calculateVolts(oscState.biasEnabled, ch, raw, oscState.resolution,
+                    oscState.divider, freqComp, zeroOverride, rangeDiv)
                     + getRateZeroCorr(ch);
             }
             return 0;
@@ -148,27 +168,20 @@
 
     // Storage layout: { [resolution]: { [rateKey]: [ch0, ch1, ch2, ch3] } }
     // rateKey = "<rate>" for bias OFF, "<rate>b" for bias ON — zero differs per bias.
-    // v4: entries are probe-referred corrections (V), not pin-referred zeros.
-    // v5: separate entries per bias state (auto-polarity switches bias dynamically).
     const RATE_ZERO_KEY = 'microtester_osc_rate_zero_v5';
     const RATE_ZERO_MODES = {
         12: [1, 10, 50, 100, 250, 500, 1000, 2000, 2800],
         8: [1, 10, 50, 100, 250, 500, 1000, 2000, 2800, 3818, 5000, 10000, 20000]
     };
-
     const rateZeroRateKey = (rate, biasEnabled) => String(rate) + (biasEnabled ? 'b' : '');
 
-    // In-memory cache — avoids JSON.parse on every sample.
     let rateZeroCache = (() => {
         try { return JSON.parse(localStorage.getItem(RATE_ZERO_KEY)) || {}; }
         catch (e) { return {}; }
     })();
     if (Array.isArray(rateZeroCache)) rateZeroCache = {}; // guard against legacy array format
 
-    function loadRateZeroMap() {
-        return rateZeroCache;
-    }
-
+    function loadRateZeroMap() { return rateZeroCache; }
     function saveRateZeroMap(map) {
         rateZeroCache = map;
         try { localStorage.setItem(RATE_ZERO_KEY, JSON.stringify(map)); } catch (e) { /* storage full */ }
@@ -377,6 +390,28 @@
 
     let pllLockedTrigPos = null;
 
+    // The "AC chunk" setting: how many points the device puts into one frame.
+    // The firmware decimates to that many min/max pairs (buckets); 0 = the
+    // default 800. The value is only used in the non-ETS modes.
+    function readOscBuckets() {
+        const sel = document.getElementById('cfgOscChunk');
+        if (!sel) return 800;
+        const samples = parseInt(sel.value) || 1600;
+        let buckets = Math.floor(samples / 2);
+        if (buckets < 16) buckets = 16;
+        if (buckets > 800) buckets = 800;
+        return buckets;
+    }
+
+    // Is the frame a decimated min/max frame? The device sends 2 points per
+    // bucket, and the bucket count is the "AC chunk" setting. A firmware that
+    // does not know the chunk byte always sends 1600 points - accept that too.
+    function frameIsDecimated(samples, isEts) {
+        if (isEts || !samples) return false;
+        if (samples.length === 2 * oscState.oscBuckets) return true;
+        return samples.length === 1600;
+    }
+
     function findTriggerPoint(samples, samplesOnScreen) {
         if (!samples || samples.length < 10) return { index: -1, frac: 0 };
 
@@ -449,7 +484,7 @@
 
         if (vPP_raw > 0.05) {
             const isEts = isEtsMode();
-            const isDecimated = !isEts && (samples.length === 1600);
+            const isDecimated = frameIsDecimated(samples, isEts);
 
             const wave = [];
             if (isDecimated) {
@@ -593,7 +628,7 @@
 
         // Flag Min/Max-decimated frames: freq/duty there come from the midpoint
         // envelope, not raw samples — consumers must not trust them for IF readout.
-        const frameDecimated = !isEtsMode() && samples.length === 1600;
+        const frameDecimated = frameIsDecimated(samples, isEtsMode());
 
         // Return the absolute peak-to-peak for UI, as is standard
         return { vMin, vMax, vPP: vPP_raw, vAvg, freq, period, duty, decimated: frameDecimated };
@@ -711,12 +746,27 @@
         const vDda = (window.Calibration && window.Calibration.vDda) || oscState.vRef || 3.3;
 
         let vMaxLim, vMinLim, lblMax, lblMin;
-        if (oscState.divider > 1.0) {
-            const divider = 21.0;
-            vMaxLim = (vDda / 2.0) * divider;
-            vMinLim = -(vDda / 2.0) * divider;
+        if (oscState.rangeOverride && oscState.divider > 1.0) {
+            // Explicit range: its bias point may be far from vDda/2.
+            const vz = oscState.biasEnabled ? (oscState.vzOn || vDda / 2.0) : 0;
+            vMaxLim = (vDda - vz) * oscState.divider;
+            vMinLim = -vz * oscState.divider;
             lblMax = '+' + vMaxLim.toFixed(1) + 'V MAX';
             lblMin = vMinLim.toFixed(1) + 'V MIN';
+        } else if (oscState.divider > 1.0) {
+            const divider = oscState.divider;
+            if (!oscState.biasEnabled) {
+                // Hi-Z: the node cannot go below 0 V, useful range is 0..vDda*divider
+                vMaxLim = vDda * divider;
+                vMinLim = 0.0;
+                lblMax = '+' + vMaxLim.toFixed(1) + 'V MAX';
+                lblMin = '0V MIN';
+            } else {
+                vMaxLim = (vDda / 2.0) * divider;
+                vMinLim = -(vDda / 2.0) * divider;
+                lblMax = '+' + vMaxLim.toFixed(1) + 'V MAX';
+                lblMin = vMinLim.toFixed(1) + 'V MIN';
+            }
         } else {
             vMaxLim = vDda;
             vMinLim = 0.0;
@@ -776,7 +826,7 @@
         const trigSamplePos = isEts ? 0 : (samples.length * 0.5);
 
         // Determine if this is a decimated Min/Max frame (only in non-ETS mode when length is 1600)
-        const isDecimated = !isEts && (samples.length === 1600);
+        const isDecimated = frameIsDecimated(samples, isEts);
 
         // Horizontal pixel scale.
         // In ETS the frame always spans the full real capture window (samples.length / rateHz),
@@ -870,7 +920,7 @@
         const perChRateKHz = oscState.sampleRateKHz;   // per-channel rate requested (multi-mode: ADC interleaves, each channel gets this rate)
         const isEts = isEtsMode();
         const truePerChRateKHz = isEts ? Math.min(perChRateKHz, 6000) : perChRateKHz;
-        const frameSamples = (oscState.currentFrame && oscState.currentFrame.length > 0) ? oscState.currentFrame.length : 1600;
+        const frameSamples = (oscState.currentFrame && oscState.currentFrame.length > 0) ? oscState.currentFrame.length : 2 * oscState.oscBuckets;
         const effTimePerDiv = isEts
             ? (frameSamples / (truePerChRateKHz * 1000)) / GRID_DIVISIONS_X   // reqRate kHz -> Hz
             : oscState.timePerDiv;
@@ -1011,9 +1061,7 @@
                 }
             }
             oscState.triggered = anyTriggered;
-            if (oscState.triggerMode === 'single' && anyTriggered && !oscState.singleCaptured) {
-                oscState.singleCaptured = true;
-            } else if (!anyTriggered && oscState.triggerMode === 'normal') {
+            if (!anyTriggered && oscState.triggerMode === 'normal') {
                 oscState.animFrameId = requestAnimationFrame(renderFrame);
                 return;
             }
@@ -1035,9 +1083,6 @@
             if (displaySamples.length > 0) {
                 triggerRes = { index: displaySamples.length / 2, frac: 0 };
                 oscState.triggered = true;
-                if (oscState.triggerMode === 'single' && !oscState.singleCaptured) {
-                    oscState.singleCaptured = true;
-                }
             } else {
                 oscState.triggered = false;
                 if (oscState.triggerMode === 'normal') {
@@ -1738,6 +1783,9 @@
             // Single channel (or legacy) frame
             const frame = convertChannel(dataPayload, oscState.channel);
             oscState.currentFrame = frame;
+            // Single fires on a genuinely new frame from the device, never on
+            // a stale buffer already sitting in currentFrame.
+            if (oscState.triggerMode === 'single') oscState.singleCaptured = true;
         }
 
         oscState.frameSeq = (oscState.frameSeq || 0) + 1;
@@ -1757,10 +1805,25 @@
     }
 
     // ======================== Auto-Polarity (Bias) ========================
-    // Like the voltmeter: with bias OFF, a negative input clamps the ADC at 0 raw
-    // (maxRaw <= 2) -> turn bias ON. With bias ON, a floating or positive input sits
-    // at/above mid-rail (avgRaw >= 2000) -> turn bias OFF. Requires several
-    // consecutive frames to vote and a cooldown, and only switches between frames.
+    // While the bias is OFF the probe node follows the input directly (11x
+    // divider, no offset) and the ADC node cannot go below 0 V: a negative
+    // input is clipped at 0.
+    //   - ONLY a real AC waveform that is clipped at 0 V turns the bias ON:
+    //     it must have a clear POSITIVE excursion above the rail AND a
+    //     meaningful part of the frame sitting on the rail (negative half cut
+    //     off). An unconnected probe is pulled to GND by the divider's R2 and
+    //     sits on the rail all the time - no positive excursion, so no switch.
+    //   - a frame that sits completely on the rail is idle, NOT a negative
+    //     signal: it must never turn the bias on.
+    // While the bias is ON the node sits at the mid-rail and follows the
+    // input with 21x. The signal is entirely positive only when its LOWEST
+    // point is at/above the mid-rail - a sine around 0 V has its mean at the
+    // mid-rail but dips below it, and only the biased mode can show that.
+    // A flat frame at the mid-rail is a ~0 V DC level: the bias stays on, it
+    // is the mode that shows it without clipping (and it avoids the scope
+    // flipping between the rail and the mid-rail once per second).
+    // The switch needs several consecutive frames to vote plus a cooldown,
+    // and it only switches between frames.
     function maybeAutoBias(dataPayload, bytesPerSample) {
         if (!oscState.autoPolarity) return;
         if (!isOsc30VMode()) return;
@@ -1768,14 +1831,38 @@
         const now = performance.now();
         if (now - oscState.autoBiasLastSwitch < 1000) return;
 
-        let mn = Infinity, mx = -Infinity, sum = 0, n = 0;
+        // Thresholds depend on the ADC resolution (12-bit: 0..4095).
+        const bits = (bytesPerSample === 2) ? 12 : 8;
+        const MID = 1 << (bits - 1);                 // mid-rail of the ADC
+        const RAIL = (bits === 12) ? 2 : 1;          // counts that count as 0 V at the node
+        const FLAT = (bits === 12) ? 8 : 2;          // below this a frame is a DC level
+        // The peak above the rail has to be a CLEAR signal: a couple of counts
+        // of interference on an idle probe must never switch the bias on, only
+        // a real AC waveform that is cut off at 0 V does. 40 counts (12 bit)
+        // are ~0.35 V at the probe in the 11x mode - well above the ADC noise
+        // and above the usual interference on an idle input.
+        const SIGNAL_MIN = (bits === 12) ? 40 : 3;
+        // Zero level while the bias pin is driven. Use the range's known
+        // virtual zero (or the calibrated pin offset); the ADC mid-rail is
+        // only a fallback for unknown hardware.
+        const adcMax = (1 << bits) - 1;
+        const vRef = (window.Calibration && window.Calibration.vDda) || oscState.vRef || 3.3;
+        let biasZeroRaw = MID;
+        if (oscState.vzOn > 0) {
+            biasZeroRaw = (oscState.vzOn / vRef) * adcMax;
+        } else if (window.Calibration && window.Calibration.biasOffsets &&
+                   window.Calibration.biasOffsets[oscState.channel] > 0) {
+            biasZeroRaw = (window.Calibration.biasOffsets[oscState.channel] / vRef) * adcMax;
+        }
+
+        let mn = Infinity, mx = -Infinity, n = 0, rail = 0;
         if (bytesPerSample === 2) {
             const view = new DataView(dataPayload.buffer, dataPayload.byteOffset, dataPayload.byteLength);
             for (let i = 0; i + 1 < dataPayload.length; i += 2) {
                 const v = view.getUint16(i, true);
                 if (v < mn) mn = v;
                 if (v > mx) mx = v;
-                sum += v;
+                if (v <= RAIL) rail++;
                 n++;
             }
         } else {
@@ -1783,18 +1870,32 @@
                 const v = dataPayload[i];
                 if (v < mn) mn = v;
                 if (v > mx) mx = v;
-                sum += v;
+                if (v <= RAIL) rail++;
                 n++;
             }
         }
         if (n === 0) return;
-        const avg = sum / n;
 
         let want = null;
-        if (!oscState.biasEnabled && mx <= 2) {
-            want = true;   // clamped at GND -> negative input, need bias
-        } else if (oscState.biasEnabled && avg >= 2000) {
-            want = false;  // at/above mid-rail -> floating or positive
+        if (!oscState.biasEnabled) {
+            // Full AC cycle with its negative half cut off at 0 V:
+            //  - clear positive peak above the rail (idle probes have none),
+            //  - a real share of samples on the rail (negative excursion),
+            //  - and a real share above it (not a flat idle/DC level).
+            const hasPositive = mx >= RAIL + SIGNAL_MIN;
+            const dipsBelow = rail * 20 >= n;          // >= 5 % clipped at 0 V
+            const swingsAbove = (n - rail) * 20 >= n;  // >= 5 % above the rail
+            if (hasPositive && dipsBelow && swingsAbove && (mx - mn) > SIGNAL_MIN) {
+                want = true;
+            }
+        } else {
+            // Bias is only needed while the signal actually dips below 0 V.
+            // Compare against the range's real bias zero (~1950 for ±30V),
+            // not the ADC mid-rail: an idle probe or a positive-only signal
+            // never dips below it and the bias can be released.
+            if (mn >= biasZeroRaw - 2) {
+                want = false;
+            }
         }
 
         if (want === null || want === oscState.biasEnabled) {
@@ -1803,11 +1904,11 @@
         }
 
         oscState.autoBiasVotes++;
-        if (oscState.autoBiasVotes >= 4) {
+        if (oscState.autoBiasVotes >= 6) {
             oscState.autoBiasVotes = 0;
             oscState.autoBiasLastSwitch = now;
             oscState.biasEnabled = want;
-            oscState.divider = want ? 21.0 : 11.0;
+            oscState.divider = want ? oscState.dividerOn : oscState.dividerOff;
             restartOsc(); // bias flag + trigger level are sent in the start payload
         }
     }
@@ -1815,6 +1916,58 @@
     // ======================== UI Controls ========================
     document.addEventListener('DOMContentLoaded', () => {
         initCanvas();
+
+        // --- Draggable waveform / FFT height divider (same style as the
+        //     split-window splitter in app.js) ---
+        const oscSplitter = document.getElementById('oscSplitter');
+        const oscWaveBox = canvas ? canvas.parentElement : null;
+        const oscSpecBox = document.getElementById('oscSpectrumContainer');
+        // The panel grows with its content (height:auto), so flex-grow alone
+        // cannot resize the canvases - their min-heights win. Use explicit
+        // pixel heights instead.
+        let oscWaveH = 400, oscSpecH = 300;
+        function applyOscSplit() {
+            if (!oscWaveBox || !oscSpecBox) return;
+            const clampH = (v) => Math.max(120, Math.min(2000, Math.round(v)));
+            oscWaveBox.style.flex = '0 0 auto';
+            oscSpecBox.style.flex = '0 0 auto';
+            oscWaveBox.style.minHeight = '120px';
+            oscSpecBox.style.minHeight = '120px';
+            oscWaveBox.style.height = clampH(oscWaveH) + 'px';
+            oscSpecBox.style.height = clampH(oscSpecH) + 'px';
+            window.dispatchEvent(new Event('resize'));
+        }
+        window.applyOscSplit = applyOscSplit;
+        if (oscSplitter && oscWaveBox && oscSpecBox) {
+            oscSplitter.addEventListener('pointerdown', (ev) => {
+                if (oscSpecBox.style.display === 'none') return;
+                ev.preventDefault();
+                oscSplitter.classList.add('dragging');
+                const startY = ev.clientY;
+                const startWave = oscWaveBox.getBoundingClientRect().height;
+                const startSpec = oscSpecBox.getBoundingClientRect().height;
+                const total = Math.max(240, startWave + startSpec);
+                const onMove = (e) => {
+                    const h = Math.max(120, Math.min(total - 120, startWave + e.clientY - startY));
+                    oscWaveH = h;
+                    oscSpecH = total - h;
+                    applyOscSplit();
+                };
+                const onUp = () => {
+                    oscSplitter.classList.remove('dragging');
+                    window.removeEventListener('pointermove', onMove);
+                    window.removeEventListener('pointerup', onUp);
+                };
+                window.addEventListener('pointermove', onMove);
+                window.addEventListener('pointerup', onUp);
+            });
+            oscSplitter.addEventListener('dblclick', (ev) => {
+                ev.preventDefault();
+                oscWaveH = 400;
+                oscSpecH = 300;
+                applyOscSplit();
+            });
+        }
 
         // --- Start / Stop ---
         const btnOscStartStop = document.getElementById('btnOscStartStop');
@@ -1900,6 +2053,10 @@
                 if (oscState.triggerMode === 'single') {
                     oscState.singleCaptured = false;
                     oscState.frozenWaveform = null;
+                    // Drop the previous running frame: single must wait for a
+                    // real trigger event instead of showing stale data.
+                    oscState.currentFrame = new Float64Array(0);
+                    if (oscState.multiFrames) oscState.multiFrames = [null, null, null, null];
                 }
                 if (oscState.running) restartOsc();
             });
@@ -1989,10 +2146,17 @@
             if (!cfgOscVoltRange) return;
             const sel = cfgOscVoltRange.options[cfgOscVoltRange.selectedIndex];
             const gainRatio = parseFloat(sel.getAttribute('data-divider')) || 1.0;
+            const dividerOn = parseFloat(sel.getAttribute('data-divider-on')) || gainRatio;
+            const vzOn = parseFloat(sel.getAttribute('data-vz-on')) || 0;
             const biasEnabled = sel.getAttribute('data-bias') === 'true';
             const autoPolarity = sel.getAttribute('data-autopolarity') === 'true';
+            const rangeOverride = sel.getAttribute('data-rangeoverride') === 'true';
 
             oscState.divider = gainRatio;
+            oscState.dividerOff = gainRatio;
+            oscState.dividerOn = dividerOn;
+            oscState.vzOn = vzOn;
+            oscState.rangeOverride = rangeOverride;
             oscState.biasEnabled = biasEnabled;
             oscState.autoPolarity = autoPolarity;
             oscState.autoBiasVotes = 0;
@@ -2130,6 +2294,15 @@
         if (cfgOscOversample) {
             cfgOscOversample.addEventListener('change', () => {
                 oscState.oversample = parseInt(cfgOscOversample.value);
+                if (oscState.running) restartOsc();
+            });
+        }
+
+        // --- AC chunk (points per USB frame) ---
+        const cfgOscChunk = document.getElementById('cfgOscChunk');
+        if (cfgOscChunk) {
+            cfgOscChunk.addEventListener('change', () => {
+                oscState.oscBuckets = readOscBuckets();
                 if (oscState.running) restartOsc();
             });
         }
@@ -2354,6 +2527,14 @@
     function startOsc() {
         const btnOscStartStop = document.getElementById('btnOscStartStop');
 
+        // The SDR receiver and the oscilloscope share ADC1 / DMA2_Stream0 /
+        // TIM2 and the 48 KB RAM pool - they can never run together. The
+        // firmware stops the SDR when the scope starts; stopping it here as
+        // well keeps the SDR panel from showing a dead stream as running.
+        if (window.MicroSdr && window.MicroSdr.state && window.MicroSdr.state.running) {
+            window.MicroSdr.stop();
+        }
+
         oscState.running = true;
         oscState.singleCaptured = false;
         oscState.frozenWaveform = null;
@@ -2415,7 +2596,7 @@
             : (1 << oscState.channel);
         const reqRate = oscState.sampleRateKHz;
 
-        const payload = new Uint8Array(14);
+        const payload = new Uint8Array(16);
         payload[0] = pinMask;
         payload[1] = oscState.oversample;
         payload[2] = reqRate & 0xFF;
@@ -2464,6 +2645,11 @@
         payload[11] = oscState.resolution === 12 ? 1 : 0;
         payload[12] = oscState.sessionId;
         payload[13] = reqChannel;  // trigger channel index (for single mode == only channel)
+        // Frame size: buckets = min/max pairs per frame (0 = the default 800).
+        // The ETS modes need the untouched capture, so they keep the default.
+        oscState.oscBuckets = isEtsMode() ? 800 : readOscBuckets();
+        payload[14] = isEtsMode() ? 0 : (oscState.oscBuckets & 0xFF);
+        payload[15] = isEtsMode() ? 0 : ((oscState.oscBuckets >> 8) & 0xFF);
 
         // Remember what we asked firmware for (used by measurements & decimation logic)
         oscState.isEts = isEtsReq;
@@ -2534,7 +2720,7 @@
         const reqChannel = chs[0];  // trigger channel = first active channel in mask order
         const reqRate = oscState.sampleRateKHz;
 
-        const payload = new Uint8Array(14);
+        const payload = new Uint8Array(16);
         payload[0] = pinMask;
         payload[1] = oscState.oversample;
         payload[2] = reqRate & 0xFF;
@@ -2578,6 +2764,10 @@
         payload[11] = oscState.resolution === 12 ? 1 : 0;
         payload[12] = oscState.sessionId;
         payload[13] = reqChannel;
+        // Frame size: buckets = min/max pairs per frame (0 = the default 800)
+        oscState.oscBuckets = isEtsMode() ? 800 : readOscBuckets();
+        payload[14] = isEtsMode() ? 0 : (oscState.oscBuckets & 0xFF);
+        payload[15] = isEtsMode() ? 0 : ((oscState.oscBuckets >> 8) & 0xFF);
 
         // Remember what we asked firmware for
         oscState.isEts = isEtsReq;

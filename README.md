@@ -68,7 +68,10 @@ Release v1.4: minor fix for capacitor
 
 Release v1.5: added SDR (undersampling or external Polyakov mixer).  added modulator generator. more minor fixes. new function maybe unstable 
 
+Release v1.6: added AmMeter. Continuity Test. FFT spectrum on oscil and sdr. fix bugs
 
 Lib usage in project:
 
 usbdfu: https://github.com/devanlai/webdfu
+
+Usage PolyForm Noncommercial License 1.0.0

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <math.h>
 #include "adc_sampler.h"
+#include "sine_lut.h"
 
 #if defined(ARDUINO_ARCH_STM32)
 #include "HardwareTimer.h"
@@ -14,9 +15,7 @@
 #define MOD_SWING_Q15      24576   // 0.75 * 32768 — sigma-delta full-scale headroom
 #define MOD_TONE_AMPL_Q15  22937   // internal tone amplitude (0.7 FS)
 #define MOD_AM_SCALE_Q15   12288   // AM carrier scale = 3/8 (peak of 100 % AM = 0.75)
-#define MOD_SINE_N         256u
-
-#define MOD_PI             3.14159265f
+#define MOD_SINE_N         SINE_LUT_N  // carrier/tone sine comes from the shared Q15 LUT
 
 // Sigma-delta bitstream ring lives in the shared pool "dual dac" slot —
 // the standalone sigma_delta_dac buffer is owned by its own module, the
@@ -24,6 +23,12 @@
 #define MOD_RING_BASE      (g_sharedMem.dual.dac_buf)
 #define MOD_RING_HQ        8192u   // prescalerExp 5  -> 1.3125 Mbps, 25.0 ms half
 #define MOD_RING_STD       4096u   // prescalerExp 6  ->  656 kbps,  24.9 ms half
+
+// Browser-encoded PCM (int8 @ MOD_FS) lives in the oscilloscope frame slot:
+// the modulator is the only owner of the shared pool while a USB source runs.
+#define MOD_USB_RING_BASE  (g_sharedMem.dual.osc_usb.osc_frame_buf)
+#define MOD_USB_RING_SIZE  8192u   // 256 ms of mono audio at 32 kHz
+#define MOD_USB_RING_MASK  (MOD_USB_RING_SIZE - 1u)
 
 // Local ADC sample prefetch (uint16 samples). One burst consumes ~804
 // samples at HQ / ~400 at half-filled STD, so 1024 is a safe ceiling.
@@ -69,12 +74,15 @@ static float s_sampleF = 0.0f;           // current sample in ±0.75 float domai
 static uint32_t s_osrAcc = 0;            // fractional sample-advance accumulator
 
 // Modulation state
-static int16_t s_sinLut[MOD_SINE_N];
 static uint32_t s_cPhase = 0;            // carrier phase (32-bit)
 static uint32_t s_mPhase = 0;            // internal tone phase (32-bit)
 
 // SSB state
-static int16_t s_hbuf[15];
+// The Hilbert FIR below reads the 15 most recent samples through the index
+// mask (s_hPos - j) & 15, so the history buffer MUST have a power-of-two size
+// of 16 (a 15-entry buffer made s_hPos reach index 15 -> out-of-bounds
+// read AND write, corrupting the neighbouring state variables).
+static int16_t s_hbuf[16];
 static uint8_t s_hPos = 0;
 static int16_t s_mDelay[8];
 static uint8_t s_mDPos = 0;
@@ -83,9 +91,13 @@ static uint8_t s_mDPos = 0;
 static uint16_t s_adcPref[ADC_PREF_MAX];
 static volatile uint16_t s_adcLen = 0, s_adcPos = 0;
 static uint16_t s_lastRaw = 2048;
-static int32_t s_dcState = 2048;         // DC blocker state (raw ADC units)
+static int32_t s_dcState = 2048;         // DC blocker state (raw ADC units, or int8 for USB)
 static int32_t s_envPeak = 1024;         // pre-AGC envelope peak (Q15)
 static int32_t s_agcQ15 = 32768;         // AGC gain (Q15, 32768 = unity)
+
+// USB audio source ring (int8 PCM, written from CMD_MOD_AUDIO_DATA)
+static volatile uint16_t s_usbHead = 0, s_usbTail = 0;
+static int8_t s_lastUsbSample = 0;
 
 static int32_t clamp32(int32_t v, int32_t lo, int32_t hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
@@ -114,9 +126,6 @@ static void mod_load_defaults() {
 }
 
 void modulator_init() {
-    for (uint32_t i = 0; i < MOD_SINE_N; i++) {
-        s_sinLut[i] = (int16_t)lrintf(32767.0f * sinf(2.0f * MOD_PI * (float)i / (float)MOD_SINE_N));
-    }
     memset(s_hbuf, 0, sizeof(s_hbuf));
     memset(s_mDelay, 0, sizeof(s_mDelay));
     memset(s_adcPref, 0, sizeof(s_adcPref));
@@ -168,7 +177,7 @@ void modulator_apply(const ModConfig* cfg) {
 
 bool modulator_is_running()     { return s_running; }
 bool modulator_source_is_adc()  { return s_cfg.source == MOD_SRC_ADC; }
-bool modulator_mode_is_classd() { return s_cfg.mode == MOD_MODE_CLASSD; }
+bool modulator_source_is_usb()  { return s_cfg.source == MOD_SRC_USB; }
 
 // ======================= External envelope pipeline =======================
 
@@ -216,9 +225,36 @@ static void adc_prefetch(uint16_t want) {
     }
 }
 
+// ---- USB (browser-encoded) PCM source ----
+
+// Pull one int8 sample. On underrun hold the last value instead of slamming
+// to zero, so a brief USB hiccup does not click the carrier.
+static inline int32_t usb_pull_sample() {
+    if (s_usbTail != s_usbHead) {
+        const int8_t v = (int8_t)MOD_USB_RING_BASE[s_usbTail];
+        s_usbTail = (s_usbTail + 1) & MOD_USB_RING_MASK;
+        s_lastUsbSample = v;
+        return v;
+    }
+    return s_lastUsbSample;
+}
+
+// Host upload: append bytes to the ring. Full -> drop the remaining bytes;
+// the browser can recover by simply sending the next block later.
+void modulator_audio_write(const uint8_t* data, uint16_t len) {
+    if (!data) return;
+    for (uint16_t i = 0; i < len; i++) {
+        const uint16_t next = (s_usbHead + 1u) & MOD_USB_RING_MASK;
+        if (next == s_usbTail) break;
+        MOD_USB_RING_BASE[s_usbHead] = data[i];
+        s_usbHead = next;
+    }
+}
+
 // Update the AGC gain (call at burst rate while an external source runs)
 static void agc_update() {
-    if (s_cfg.source != MOD_SRC_ADC || !s_cfg.normalizeOn || s_cfg.normTargetPct == 0) {
+    if ((s_cfg.source != MOD_SRC_ADC && s_cfg.source != MOD_SRC_USB) ||
+        !s_cfg.normalizeOn || s_cfg.normTargetPct == 0) {
         s_agcQ15 = 32768;
         return;
     }
@@ -250,9 +286,20 @@ static int32_t env_source_sample() {
         int32_t envQ15 = (int32_t)e * 16;
         if (envQ15 > 32767) envQ15 = 32767; else if (envQ15 < -32768) envQ15 = -32768;
         env01 = (envQ15 * s_agcQ15) >> 15;
+    } else if (s_cfg.source == MOD_SRC_USB) {
+        const int32_t v = usb_pull_sample();       // -128 .. 127
+        // Same conditioning chain as the ADC path, in the int8 domain.
+        s_dcState += (v - s_dcState) >> 7;         // ~250 Hz HPF @ 32 kHz
+        int32_t e = ((v - s_dcState) * (int32_t)s_cfg.gainQ8) >> 8;
+        e += ((int32_t)s_cfg.offsetQ7 * (int32_t)MOD_SWING_Q15) >> 7;
+        int32_t a = (e >= 0) ? e : -e;
+        if (a > s_envPeak) s_envPeak += (a - s_envPeak) >> 3;
+        else if (s_envPeak > 16) s_envPeak -= s_envPeak >> 13;
+        int32_t envQ15 = clamp32(e * 256, -32768, 32767); // int8 FS -> Q15
+        env01 = (envQ15 * s_agcQ15) >> 15;
     } else {
         s_mPhase += s_cfg.modInc;
-        env01 = ((int32_t)s_sinLut[(s_mPhase >> 24) & (MOD_SINE_N - 1)] * (int32_t)MOD_TONE_AMPL_Q15) >> 15;
+        env01 = ((int32_t)SIN256[(s_mPhase >> 24) & (MOD_SINE_N - 1)] * (int32_t)MOD_TONE_AMPL_Q15) >> 15;
     }
     return clamp32(env01, -(int32_t)MOD_SWING_Q15, (int32_t)MOD_SWING_Q15);
 }
@@ -267,7 +314,7 @@ static int32_t modulator_next() {
     case MOD_MODE_AM: {
         s_cPhase += s_cfg.carrierInc;
         const int32_t amp = 32768 + (((int32_t)s_cfg.depthQ15 * env01) >> 15);
-        const int32_t sinv = s_sinLut[(s_cPhase >> 24) & (MOD_SINE_N - 1)];
+        const int32_t sinv = SIN256[(s_cPhase >> 24) & (MOD_SINE_N - 1)];
         // (1 + m*env)*sin ∈ ±2 FS at 100 % depth — scale the carrier by 3/8 so
         // the peak never exceeds the sigma-delta range (2*0.375 = 0.75).
         out = (int32_t)(((int64_t)((int64_t)amp * (int64_t)sinv >> 15) * MOD_AM_SCALE_Q15) >> 15);
@@ -277,7 +324,7 @@ static int32_t modulator_next() {
     case MOD_MODE_FM: {
         const int32_t dev = (int32_t)(((int64_t)s_cfg.devInc * env01) >> 15);
         s_cPhase += s_cfg.carrierInc + dev;
-        out = ((int32_t)s_sinLut[(s_cPhase >> 24) & (MOD_SINE_N - 1)] * swing) >> 15;
+        out = ((int32_t)SIN256[(s_cPhase >> 24) & (MOD_SINE_N - 1)] * swing) >> 15;
         break;
     }
 
@@ -299,8 +346,8 @@ static int32_t modulator_next() {
         const int32_t mh = (int32_t)(acc >> 15);  // m-hat(n), aligned with m(n)
         s_cPhase += s_cfg.carrierInc;
         const uint8_t idx = (s_cPhase >> 24) & (MOD_SINE_N - 1);
-        const int32_t sinv = s_sinLut[idx];
-        const int32_t cosv = s_sinLut[(idx + 64) & (MOD_SINE_N - 1)];
+        const int32_t sinv = SIN256[idx];
+        const int32_t cosv = SIN256[(idx + 64) & (MOD_SINE_N - 1)];
         // Verified for a tone m = A*sin(wm*t) -> m-hat = A*cos(wm*t):
         //   m*cos + m-hat*sin = A*sin(wm + wc)  -> UPPER sideband (USB)
         //   m*cos - m-hat*sin = A*sin(wm - wc)  -> LOWER sideband (LSB)
@@ -458,10 +505,11 @@ static bool start_adc_source(uint32_t rateHz) {
 void modulator_start() {
     modulator_stop();
 
-#if !defined(ARDUINO_ARCH_STM32)
-    s_running = true;
-    return;
-#else
+    if (s_cfg.source == MOD_SRC_USB) {
+        s_usbHead = 0; s_usbTail = 0; s_lastUsbSample = 0;
+        s_dcState = 0; s_envPeak = 1024; s_agcQ15 = 32768;
+    }
+
     const uint8_t mode = s_cfg.mode;
 
     uint32_t tickUs;
@@ -531,7 +579,6 @@ void modulator_start() {
     s_tick->resume();
 
     s_running = true;
-#endif
 }
 
 void modulator_stop() {
@@ -581,6 +628,7 @@ void modulator_stop() {
     }
     memset(s_adcPref, 0, sizeof(s_adcPref));
     s_adcLen = 0; s_adcPos = 0;
+    s_usbHead = 0; s_usbTail = 0; s_lastUsbSample = 0;
 #endif
     s_running = false;
 }

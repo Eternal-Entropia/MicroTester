@@ -1,5 +1,5 @@
 // MicroTester Progressive Web App - Service Worker
-const CACHE_NAME = 'microtester-rv1.5-conn35';
+const CACHE_NAME = 'microtester-v1.6';
 
 const ASSETS_TO_CACHE = [
   './',
@@ -9,18 +9,21 @@ const ASSETS_TO_CACHE = [
   'css/common.css',
   'css/start.css',
   'css/main.css',
-  'js/app.js',
-  'js/voltmeter.js',
-  'js/oscilloscope.js',
-  'js/comp_tester.js',
+  'js/app.js?v=7',
+  'js/multimeter.js?v=27',
+  'js/oscilloscope.js?v=21',
+  'js/spectrum.js?v=8',
+  'js/dsp.js?v=1',
+  'js/comp_tester.js?v=22',
   'js/pwm_generator.js?v=5',
-  'js/signal_generator.js?v=3',
+  'js/signal_generator.js?v=8',
   'js/logger.js?v=2',
-  'js/freqresp.js?v=61',
-  'js/sdr.js?v=24',
-  'js/modulator.js?v=4',
-  'js/calibration.js',
-  'js/usb_protocol.js',
+  'js/freqresp.js?v=71',
+  'js/sdr.js?v=41',
+  'js/sdr_scan.js?v=7',
+  'js/modulator.js?v=7',
+  'js/calibration.js?v=8',
+  'js/usb_protocol.js?v=9',
   'js/dfu.js',
   'js/dfuse.js',
   'img/icon.svg',
