@@ -22,7 +22,7 @@ MicroTester transforms low-cost microcontrollers into a powerful desktop laborat
   - **Diodes & LEDs**: Forward Voltage ($V_f$) & Pinout (Anode/Cathode)
   - **BJT Transistors**: $h_{FE} / \beta$, $V_{be}$, and Pinout (B, C, E)
   - **MOSFETs (N-Ch / P-Ch)**: $V_{th}$, Gate Capacitance ($C_g$), $R_{ds(on)}$, Pinout (G, D, S), and Body Diode $V_f$
-  - **Inductors & Coils**: • Inductance (L): 50 µH .. 1000 H • DC Resistance (Rdc), Q Factor & Reactance (XL)
+  - **Inductors & Coils**: • Inductance (L): 200 µH .. 1000 H • DC Resistance (Rdc), Q Factor & Reactance (XL)
 
 ---
 
@@ -67,6 +67,8 @@ Release v1.3:added phase sweep(experimental). fix inductors test
 Release v1.4: minor fix for capacitor
 
 Release v1.5: added SDR (undersampling or external Polyakov mixer).  added modulator generator. more minor fixes. new function maybe unstable 
+
+Release v1.7: LC measurement via FR sweep (Direct/Direct470/Direct8, zoom pass), unified PWM output, FR phase sync fix, clock constants (MT_*_HZ), settings reset button, pF-mode recalibration
 
 Release v1.6: added AmMeter. Continuity Test. FFT spectrum on oscil and sdr. fix bugs
 

@@ -544,7 +544,7 @@
 
             <div class="sidebar-footer">
                 <div class="text-xs text-muted" style="text-align: center;">
-                    MicroTester v1.6
+                    MicroTester v1.7
                 </div>
             </div>
         </aside>
@@ -808,7 +808,7 @@
                                     <option value="500000">500 kHz (Nyquist 250 kHz)</option>
                                     <option value="1000000">1 MHz (Nyquist 500 kHz)</option>
                                     <option value="2000000">2 MHz (Nyquist 1 MHz)</option>
-                                    <option value="2800000">2.8 MHz (12-bit max; firmware caps at 2.4 MHz)</option>
+                                    <option value="2800000">2.8 MHz (12-bit max)</option>
                                 </select>
                                 <div class="text-xs text-muted" id="voltRateHint"></div>
                             </div>
@@ -1170,12 +1170,11 @@
                                 pF Mode
                             </button>
                             <button class="btn btn-outline btn-sm" id="btnLcMode"
-                                title="LC resonant tank: ring-down measurement of f0, then solves L and/or C of a parallel L||C tank wired across two probes. Auto mode uses Rdc + ring damping; enter a known C or L for higher precision.">
+                                title="LC resonant tank: PWM sweep measurement of f0, then solves L and/or C of a parallel L||C tank wired across two probes. Enter a known C or L for higher precision.">
                                 LC Mode
                             </button>
-                            <select id="lcKnownSel" title="Which tank element is known. Auto solves both L and C from Rdc and the ring damping (lower precision)."
+                            <select id="lcKnownSel" title="Which tank element is known (wired across the DUT). The other element is computed from the resonance frequency."
                                 style="padding: 4px 8px; font-size: 12px;">
-                                <option value="auto">LC: Auto (L+C)</option>
                                 <option value="c">LC: Known C &rarr; L</option>
                                 <option value="l">LC: Known L &rarr; C</option>
                             </select>
@@ -1297,7 +1296,7 @@
                                     <span>Inductors & Coils</span>
                                 </div>
                                 <div style="font-size: 12px; color: var(--text-muted); line-height: 1.4;">
-                                    • Inductance (L): 10 µH .. 1000 H<br>
+                                    • Inductance (L): 200 µH .. 1000 H<br>
                                     • DC Resistance (Rdc), Q Factor & Reactance (XL)
                                 </div>
                             </div>
@@ -1324,6 +1323,44 @@
                             Always ensure all capacitors are fully discharged before connecting them to probe pins (TP1,
                             TP2, TP3) to protect your microcontroller from high voltage damage.
                         </div>
+                    </div>
+
+                    <!-- LC Reference Capacitor Selection (blue note) -->
+                    <div class="card"
+                        style="margin-top: 16px; padding: 18px 24px; border: 1px solid rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.05);">
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#38bdf8"
+                                stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+                                style="flex-shrink: 0;">
+                                <circle cx="12" cy="12" r="10" />
+                                <line x1="12" y1="16" x2="12" y2="12" />
+                                <line x1="12" y1="8" x2="12.01" y2="8" />
+                            </svg>
+                            <span style="font-weight: 700; color: #38bdf8; font-size: 14px; letter-spacing: 0.2px;">
+                                LC Circuit Measurement: Reference Capacitor Selection
+                            </span>
+                        </div>
+                        <div style="font-size: 12px; color: #7dd3fc; margin-top: 8px; line-height: 1.5;">
+                            For LC measurements, connect the tank between <strong>TP1 and TP2</strong> (drive on TP2, sense on TP1 via the 680Ω return). Measurement works for coils with resonance up to 1 MHz.
+                        </div>
+                        <table style="margin-top: 10px; border-collapse: collapse; font-size: 12px; color: #7dd3fc; line-height: 1.5;">
+                            <tr>
+                                <th style="text-align: left; padding: 4px 16px 4px 0; color: #38bdf8;">Inductance to measure</th>
+                                <th style="text-align: left; padding: 4px 0; color: #38bdf8;">Capacitor to use</th>
+                            </tr>
+                            <tr>
+                                <td style="padding: 3px 16px 3px 0;">Millihenries (mH range)</td>
+                                <td style="padding: 3px 0;">100 pF (mind the inductor's parasitic capacitance)</td>
+                            </tr>
+                            <tr>
+                                <td style="padding: 3px 16px 3px 0;">Microhenries (µH range)</td>
+                                <td style="padding: 3px 0;">10 nF</td>
+                            </tr>
+                            <tr>
+                                <td style="padding: 3px 16px 3px 0;">Nanohenries (nH range)</td>
+                                <td style="padding: 3px 0;">Series connection: DUT in series with a good reference inductor in a high-Q tank, resonance preferably up to 100 kHz</td>
+                            </tr>
+                        </table>
                     </div>
 
                     <!-- Component Tester Debug Log Console -->
@@ -1663,8 +1700,8 @@
                             <button class="btn btn-success btn-sm" id="btnFrSweep" title="Sweep Magnitude">
                                 Gain Sweep
                             </button>
-                            <button class="btn btn-warning btn-sm" id="btnFrSweepPhase" style="background: #f59e0b; color: #0f172a; font-weight: 600; border: none;" title="Sweep Phase (Experimental)">
-                                Phase Sweep (experimental)
+                            <button class="btn btn-warning btn-sm" id="btnFrSweepPhase" style="background: #f59e0b; color: #0f172a; font-weight: 600; border: none;" title="Sweep Phase">
+                                Phase Sweep
                             </button>
                             <button class="btn btn-info btn-sm" id="btnFrSweepBode" style="background: #0284c7; color: #fff; font-weight: 600; border: none;" title="Sweep Both Gain and Phase (Bode)">
                                 Bode (Both)
@@ -1711,8 +1748,10 @@
                                     <select id="cfgFrMode">
                                         <option value="diode">Diode (Meander PA8, Diode Detector, 10 Hz – 42 MHz)
                                         </option>
-                                        <option value="direct">Direct (Meander PA8, Goertzel, 10 Hz – 1 MHz)</option>
-                                        <option value="sine" selected>Sine (Σ-Δ DAC PB5, Goertzel, 10 Hz – 1 MHz)
+                                        <option value="direct" selected>Direct (Meander TP2→TP1 via 680Ω, Goertzel, 10 Hz – 1 MHz)</option>
+                                        <option value="direct470">Direct (Meander TP2→TP1 via 470k, Goertzel, 10 Hz – 1 MHz)</option>
+                                        <option value="direct8">Direct (Meander, Goertzel, PB0+PA8 -&gt; GND 10Hz-1MHz)</option>
+                                        <option value="sine">Sine (Σ-Δ DAC PB5, Goertzel, 10 Hz – 1 MHz)
                                         </option>
                                     </select>
                                 </div>
@@ -1723,16 +1762,16 @@
                                         <option value="2">2x (2 captures)</option>
                                         <option value="4">4x (4 captures)</option>
                                         <option value="8">8x (8 captures)</option>
-                                        <option value="16" selected>16x (16 captures — Default)</option>
+                                        <option value="16">16x (16 captures)</option>
                                         <option value="32">32x (32 captures)</option>
                                         <option value="64">64x (64 captures)</option>
-                                        <option value="128">128x (128 captures — Max Precision)</option>
+                                        <option value="128" selected>128x (128 captures — Default)</option>
                                     </select>
                                 </div>
                                 <div class="config-field">
                                     <label>Points</label>
-                                    <input type="number" id="cfgFrPoints" value="96" min="2" step="1"
-                                        style="width: 100%; font-size: 13px;" placeholder="96" />
+                                    <input type="number" id="cfgFrPoints" value="256" min="2" step="1"
+                                        style="width: 100%; font-size: 13px;" placeholder="256" />
                                 </div>
                                 <!-- Quick Sweep Presets -->
                                 <div
@@ -1868,6 +1907,8 @@
                                         <option value="1">PA9 (TIM1_CH2)</option>
                                         <option value="2">PA10 (TIM1_CH3)</option>
                                         <option value="3">PB0 (TIM3_CH3)</option>
+                                        <option value="4">TP1 via RH 470k (PB1)</option>
+                                        <option value="11">TP1 via RL 680Ω (PB10, SW PWM)</option>
                                     </select>
                                 </div>
                                 <div class="config-field">
@@ -2642,7 +2683,15 @@
                                     </button>
                                     <button class="btn btn-primary btn-sm" id="btnFrCalibDirect"
                                         style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
-                                        Calibrate Direct (PA8, 10 Hz – 1 MHz)
+                                        Calibrate Direct (TP2→TP1, 10 Hz – 1 MHz)
+                                    </button>
+                                    <button class="btn btn-primary btn-sm" id="btnFrCalibDirect470"
+                                        style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
+                                        Calibrate Direct (TP2→TP1 via 470k, 10 Hz – 1 MHz)
+                                    </button>
+                                    <button class="btn btn-primary btn-sm" id="btnFrCalibDirect8"
+                                        style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
+                                        Calibrate Direct (PB0+PA8 -&gt; GND, 10Hz-1MHz)
                                     </button>
                                     <button class="btn btn-primary btn-sm" id="btnFrCalibSine"
                                         style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.5);">
@@ -2768,7 +2817,7 @@
                         </div>
 
                         <div style="font-size: 18px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px;">
-                            MicroTester v1.6
+                            MicroTester v1.7
                         </div>
 
                         <div style="font-size: 14px; color: var(--text-secondary); margin-bottom: 24px;">
@@ -2797,6 +2846,12 @@
                                     <option value="512">512x</option>
                                     <option value="1024">1024x (max accuracy)</option>
                                     </select>
+                                    </div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>LC FR Sweep Points</label>
+                                    <input type="number" id="cfgLcFrPoints" min="20" max="5000" step="1" value="400"
+                                    style="width: 140px; font-size: 13px;"
+                                    title="Number of log-spaced points in the LC-via-FR sweep (200 Hz - 1.2 MHz). More points = smoother dip / better f0, slower measurement">
                                     </div>
                           <div class="config-field" style="text-align: left;">
                                     <label>Xc Calculation Frequency (Hz)</label>
@@ -2868,6 +2923,17 @@
                                     </label>
                                     </div>
                         </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #ef4444;">Reset</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Erase All Saved Data</label>
+                                    <button class="btn btn-outline btn-sm" id="btnResetAllData"
+                                    style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.5);">
+                                    Reset All Data
+                                    </button>
+                                    <div class="text-xs text-muted" style="margin-top: 4px;">
+                                    Clears all localStorage data for this site (calibrations, offsets, FR reference curves and every setting on this browser), then reloads the page. You will need to recalibrate. This cannot be undone.
+                                    </div>
+                                    </div>
                     </div>
                 </div>
 
@@ -3099,8 +3165,8 @@
         </div><!-- /main-content -->
     </div><!-- /main-container -->
 
-    <script src="js/app.js?v=7"></script>
-    <script src="js/usb_protocol.js?v=9"></script>
+    <script src="js/app.js?v=8"></script>
+    <script src="js/usb_protocol.js?v=10"></script>
 <script src="js/dsp.js?v=1"></script>
     <script src="js/calibration.js?v=8"></script>
     <script src="js/multimeter.js?v=27"></script>
@@ -3108,9 +3174,9 @@
 <script src="js/spectrum.js?v=8"></script>
     <script src="js/pwm_generator.js?v=5"></script>
     <script src="js/signal_generator.js?v=8"></script>
-    <script src="js/comp_tester.js?v=22"></script>
+    <script src="js/comp_tester.js?v=23"></script>
     <script src="js/logger.js?v=2"></script>
-    <script src="js/freqresp.js?v=71"></script>
+    <script src="js/freqresp.js?v=72"></script>
     <script src="js/sdr.js?v=41"></script>
     <script src="js/sdr_scan.js?v=7"></script>
     <script src="js/modulator.js?v=7"></script>

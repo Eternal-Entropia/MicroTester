@@ -1,4 +1,5 @@
 #include "comp_tester.h"
+#include "protocol.h"
 #include <math.h>
 #include "adc_sampler.h"
 #include <Adafruit_TinyUSB.h>
@@ -116,12 +117,6 @@ const uint8_t perms[6][3] = {
 
 static ScanData scan_results[6];
 
-// LC mode (mode 2): ring-capture state. The engine is defined further below,
-// but comp_tester_start() clears the ready flag, so it lives up here.
-#define LC_WAVE_N 1024
-static uint16_t g_lc_wave_buf[LC_WAVE_N];   // ring capture buffer
-static bool     g_lc_wave_ready = false;
-
 static void discharge_probes_completely(uint8_t probeA = 0, uint8_t probeB = 1);
 static uint32_t measure_hfe(uint8_t c, uint8_t b, uint8_t e, bool is_pnp, uint16_t *out_vbe, uint16_t *out_iceo = NULL);
 static bool measure_capacitor(uint8_t probeA, uint8_t probeB, uint16_t* out_vloss = NULL);
@@ -204,7 +199,6 @@ void comp_tester_start(uint8_t mode, uint16_t oversample) {
     result_ready = false;
     g_esr_table_ready = false;
     g_esr_table_n = 0;
-    g_lc_wave_ready = false;   // never send a stale ring waveform
     scan_step = 0;
     
     // Start discharge
@@ -473,7 +467,7 @@ static bool measure_inductor(uint8_t pA, uint8_t pB, uint32_t r_dc_ohm100, uint3
     delayMicroseconds(200);
     
     uint32_t cpu_freq = SystemCoreClock;
-    if (cpu_freq < 10000000) cpu_freq = 84000000; // Fallback sanity check
+    if (cpu_freq < 10000000) cpu_freq = MT_SYSCLK_HZ; // Fallback sanity check
     
     // Check if line is initially LOW
     if ((GPIOA->IDR & readMaskB) == 0) {
@@ -504,7 +498,12 @@ static bool measure_inductor(uint8_t pA, uint8_t pB, uint32_t r_dc_ohm100, uint3
             // from a medium/large multi-layer coil that will collapse back to 0:
             if (elapsed < 300 && elapsed < max_cyc) {
                 uint32_t t_chk = DWT->CYCCNT;
-                while ((DWT->CYCCNT - t_chk) < 180) {
+                // 1200 cycles (~14 us) observation: large multi-layer chokes
+                // have Cp up to a few nF, whose spike discharge through the
+                // 680 ohm sense can exceed the old 180-cycle window -- the
+                // spike was then taken as the real rise and the coil failed
+                // the net_cycles gate (reported as a short).
+                while ((DWT->CYCCNT - t_chk) < 1200) {
                     if ((GPIOA->IDR & readMaskB) == 0) {
                         // Pin dropped back to 0! It was a capacitive spike from a large coil.
                         // Now wait in the tight loop for the real inductive current rise:
@@ -650,443 +649,8 @@ static bool measure_inductor(uint8_t pA, uint8_t pB, uint32_t r_dc_ohm100, uint3
     return false;
 }
 
-// ======================================================================
-// ============ LC Resonant Tank Measurement (mode 2) ===================
-// ======================================================================
-// A parallel L||C tank wired across two probes. DC-wise the coil shorts the
-// tank, so the scan finds the pair and its Rdc; the capacitor only shows up
-// through resonance. The firmware kicks the tank with a fast edge, releases
-// both probes to Hi-Z and captures the damped ring with the burst sampler:
-//
-//   - kick: probe A's ADC pin is driven directly from the GPIO (~25 ohm
-//     output resistance) for kick_us while probe B is grounded through its
-//     RL switch. A slow RL-only charge can never load a parallel tank (the
-//     coil shorts it at DC); the fast GPIO edge is what actually charges the
-//     tank capacitance before the coil can follow. The 680 ohm return path
-//     limits the coil current to VCC/(RL + Rdc) ~ 4.7 mA no matter how long
-//     the kick is, so the whole kick-duration ladder is safe.
-//   - release: probe B first (no discharge path exists while A is still
-//     driven), then probe A - the tank starts ringing at f0.
-//   - capture: adc_sampler_capture_arm/go/wait keeps the sampling grid
-//     running from before the kick, so even a multi-MHz ring is recorded
-//     from its first cycles.
-//
-// The released tank FLOATS: the ring oscillates symmetrically around the
-// common-mode level (~VCC/2), so the pin never swings far negative and the
-// ESD clamp stays mostly idle. The period comes from hysteresis upward
-// crossings of the centre level (exactly one per ring period, immune to a
-// hump vanishing into the noise floor); the envelope decay rate sigma comes
-// from the amplitudes of the maxima above the centre. The host then solves
-// everything: L = Rdc/(2*sigma), Q = pi*f0/sigma, C = 1/(w^2*L).
-//
-// Rates above fs/2 fold (alias). When the ring is faster than half the
-// sample rate, two more captures at 2400/2000 kS/s let the host resolve the
-// true f0 from the three folded estimates (up to several MHz).
-// ======================================================================
-
-#define LC_HUMP_MAX    24
-
-// g_lc_wave_buf / g_lc_wave_ready are declared near the top of this file
-// (comp_tester_start() clears the flag before the engine exists).
-
-struct LcWaveData {
-    uint32_t fsKHz;      // sample rate of the stored ring capture (kS/s)
-    uint32_t f0rawHz;    // best raw ring estimate at fsKHz (may be folded)
-    uint32_t sig_x1000;  // envelope decay rate in 1/s * 1000 (0 = unknown)
-    uint16_t flags;      // LC_FLAG_* bits
-    uint32_t rdc_x100;   // DC resistance of the tank pair, 0.01 ohm units
-    uint16_t n;          // samples stored
-};
-static LcWaveData g_lc_wave;
-
-#if defined(ARDUINO_ARCH_STM32)
-static inline void lc_dwt_init(void) {
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-}
-static inline void lc_wait_until(uint32_t t0, uint32_t dt) {
-    while ((DWT->CYCCNT - t0) < dt) {} // unsigned math handles wrap
-}
-#endif
-
-// The burst sampler addresses pins by ADC-pin index (see adc_sampler mapPin):
-// the probe ADC pins PA7/PA6/PA5 are indices 6/5/4.
-static inline uint8_t lc_capture_pin_index(uint8_t p) {
-    return (p == 0) ? 6 : ((p == 1) ? 5 : 4);
-}
-
-// Fast edge kick + release. Called with the capture already running.
-static void lc_kick(uint8_t pA, uint8_t pB, uint32_t kick_us) {
-    set_probe_hiz(pA);
-    set_probe_rl_gnd(pB);
-    pinMode(probes[pA].adc_pin, OUTPUT);
-    digitalWrite(probes[pA].adc_pin, HIGH);
-    #if defined(ARDUINO_ARCH_STM32)
-    uint32_t t0 = DWT->CYCCNT;
-    lc_wait_until(t0, kick_us * 84);  // 84 MHz core
-    #else
-    delayMicroseconds(kick_us);
-    #endif
-    // Release B first: while A is still driven there is no discharge path for
-    // the tank, so the gap between the two releases does not leak the charge.
-    set_probe_hiz(pB);
-    pinMode(probes[pA].adc_pin, INPUT_ANALOG);
-}
-
-// One excite + capture attempt. The capture is armed before the kick so the
-// ring is recorded from its very first cycle.
-static void lc_capture(uint8_t pA, uint8_t pB, uint32_t kick_us, uint32_t fsKHz, uint16_t n) {
-    // Light discharge between attempts: both probes to GND through RL
-    // (~1360 ohm x C, enough for the tank capacitors between kicks).
-    set_probe_rl_gnd(pA);
-    set_probe_rl_gnd(pB);
-    comp_delay_ms(5);
-    set_probe_hiz(pA);
-    set_probe_hiz(pB);
-    adc_sampler_capture_arm(lc_capture_pin_index(pA), g_lc_wave_buf, n, fsKHz, 0);
-    adc_sampler_capture_go();
-    lc_kick(pA, pB, kick_us);
-    adc_sampler_capture_wait();
-}
-
-struct LcHumps {
-    uint16_t idx[LC_HUMP_MAX];
-    uint16_t amp[LC_HUMP_MAX];   // amplitude above the ring centre (counts)
-    uint8_t n;
-    uint16_t peak;
-};
-
-// Analyse one ring capture:
-//   - centre level = median of a sparse subsample of the post-rail region
-//   - hysteresis upward crossings of the centre -> f0 (one per period)
-//   - maxima above the centre -> their decay rate (see lc_hump_sigma)
-// Returns false when the capture shows no usable ring.
-static bool lc_analyze_capture(const uint16_t* buf, uint16_t n, LcHumps* h,
-                               uint32_t fsKHz, uint32_t* outF0, uint16_t* outSpacing) {
-    memset(h, 0, sizeof(LcHumps));
-    uint16_t start = 0;
-    while (start < n && buf[start] >= 3900) start++;  // skip the direct-drive rail
-    if (start + 8 >= n) return false;
-
-    // Centre level: median of a sparse subsample. The ring is symmetric
-    // around the common mode, so the median is the natural centre estimate
-    // and is immune to the asymmetric first cycles and to clamped peaks.
-    uint16_t sub[64];
-    uint16_t stride = (uint16_t)((n - start) / 64);
-    if (stride == 0) stride = 1;
-    uint8_t m = 0;
-    for (uint16_t i = start; i < n && m < 64; i += stride) sub[m++] = buf[i];
-    for (uint8_t a = 1; a < m; a++) {           // insertion sort (m <= 64)
-        uint16_t v = sub[a];
-        int8_t b = (int8_t)(a - 1);
-        while (b >= 0 && sub[b] > v) { sub[b + 1] = sub[b]; b--; }
-        sub[b + 1] = v;
-    }
-    int cm = sub[m / 2];
-
-    // Active region: the flat tail after the ring dies must not contribute
-    // fake crossings or fake maxima.
-    const int ACT = 100;     // "active" deviation from the centre (counts)
-    uint16_t iFirst = n, iLast = 0;
-    uint16_t nActive = 0;
-    for (uint16_t i = start; i < n; i++) {
-        int d = (int)buf[i] - cm;
-        if (d < 0) d = -d;
-        if (d > ACT) {
-            if (i < iFirst) iFirst = i;
-            if (i > iLast) iLast = i;
-            nActive++;
-        }
-    }
-    if (nActive < 8 || iLast <= iFirst) return false;
-
-    // Hysteresis upward crossings of the centre: exactly one per period.
-    // (A plain level crossing would chatter in the noise around the centre.)
-    const int HYST = 40;     // crossing hysteresis (counts)
-    uint16_t cross[LC_HUMP_MAX + 1];
-    uint8_t nCross = 0;
-    int st = ((int)buf[iFirst] > cm) ? 1 : 0;
-    for (uint16_t i = iFirst; i <= iLast; i++) {
-        if (nCross >= LC_HUMP_MAX + 1) break;
-        if (st == 0) {
-            if ((int)buf[i] > cm + HYST) { cross[nCross++] = i; st = 1; }
-        } else if ((int)buf[i] < cm - HYST) {
-            st = 0;
-        }
-    }
-    if (nCross < 3) return false;
-    uint32_t span = (uint32_t)(cross[nCross - 1] - cross[0]);
-    if (span == 0) return false;
-    *outSpacing = (uint16_t)((span + (nCross - 1) / 2) / (nCross - 1));
-    // f0 = fs * (nCross-1) / span
-    *outF0 = (uint32_t)(((uint64_t)fsKHz * 1000ULL * (nCross - 1) + span / 2) / span);
-
-    // Maxima above the centre: their amplitudes decay as exp(-sigma*t).
-    const int HUMPMIN = 80;  // minimum hump amplitude (counts)
-    for (uint16_t i = iFirst + 1; i < iLast; i++) {
-        if (h->n >= LC_HUMP_MAX) break;
-        uint16_t v = buf[i];
-        if ((int)v < cm + HUMPMIN) continue;
-        if (v > buf[i - 1] && v >= buf[i + 1]) {
-            if (h->n > 0 && i - h->idx[h->n - 1] < 2) {
-                // merge with a hump detected one sample apart: keep the higher
-                if (v - cm > h->amp[h->n - 1]) {
-                    h->amp[h->n - 1] = (uint16_t)(v - cm);
-                    h->idx[h->n - 1] = i;
-                }
-                continue;
-            }
-            h->idx[h->n] = i;
-            h->amp[h->n] = (uint16_t)(v - cm);
-            h->n++;
-            if ((int)(v - cm) > h->peak) h->peak = (uint16_t)(v - cm);
-        }
-    }
-    return true;
-}
-
-// Envelope decay rate from the maxima amplitudes: A(t) = A0*exp(-sigma*t).
-// Humps pinned near a supply rail by the ESD clamp (amp > ~870 counts) are
-// skipped so the fit only sees clean cycles; near the noise floor the fit
-// stops as well. Returns sigma in 1/s * 1000, or 0 when unusable.
-static uint32_t lc_hump_sigma(const LcHumps* h, uint32_t fsKHz, bool* clipped) {
-    *clipped = false;
-    if (h->n < 3) return 0;
-    *clipped = (h->amp[0] > 870);
-    uint8_t i0 = 0;
-    while (i0 + 1 < h->n && h->amp[i0] > 870) i0++;       // skip clamp-shaped humps
-    uint8_t i1 = h->n - 1;
-    while (i1 > i0 && h->amp[i1] < 250) i1--;             // stop above the noise floor
-    if (i1 <= i0 + 1) return 0;
-    while (i1 > i0 + 1 && h->amp[i0] > 25 * h->amp[i1]) i0++;  // keep the fit inside ~25x
-    if (h->amp[i0] <= h->amp[i1]) return 0;
-    float dt = (float)(h->idx[i1] - h->idx[i0]) / ((float)fsKHz * 1000.0f);
-    if (dt <= 0.0f) return 0;
-    float sigma = logf((float)h->amp[i0] / (float)h->amp[i1]) / dt;
-    if (sigma <= 10.0f || sigma > 1.0e6f) return 0;
-    return (uint32_t)(sigma * 1000.0f + 0.5f);
-}
-
-// Scan-voltage accessor (same data analyze_data works on).
-static uint16_t lc_scan_v(uint8_t scanIdx, uint8_t probe, bool rh) {
-    if (probe == 0) return rh ? scan_results[scanIdx].vA_rh : scan_results[scanIdx].vA_rl;
-    if (probe == 1) return rh ? scan_results[scanIdx].vB_rh : scan_results[scanIdx].vB_rl;
-    return rh ? scan_results[scanIdx].vC_rh : scan_results[scanIdx].vC_rl;
-}
-
-// Pick the tank pair: the pair with the LOWEST bidirectional DC resistance
-// (the coil of a parallel tank is the only DC path in the circuit).
-static bool lc_pick_pair(uint8_t* outA, uint8_t* outB, uint32_t* outRdc100) {
-    uint32_t bestR = 0xFFFFFFFF;
-    uint8_t bestA = 255, bestB = 255;
-    for (int i = 0; i < 6; i++) {
-        uint8_t pV = perms[i][0];
-        uint8_t pG = perms[i][1];
-        uint16_t vV = lc_scan_v(i, pV, false);
-        uint16_t vG = lc_scan_v(i, pG, false);
-        if (!(vG > 20 && vG < 4050 && vV > vG)) continue;
-        uint32_t rl_gnd = g_RL[pG] / 10;
-        if (rl_gnd == 0) rl_gnd = 680;
-        uint32_t r_fwd = (uint32_t)(((uint64_t)rl_gnd * 100ULL * (uint32_t)(vV - vG)) / (uint64_t)vG);
-
-        // Reverse direction (same pair, swapped roles)
-        int rev = -1;
-        for (int j = 0; j < 6; j++) {
-            if (perms[j][0] == pG && perms[j][1] == pV) { rev = j; break; }
-        }
-        if (rev < 0) continue;
-        uint16_t rvV = lc_scan_v(rev, pG, false);
-        uint16_t rvG = lc_scan_v(rev, pV, false);
-        if (!(rvG > 20 && rvG < 4050 && rvV > rvG)) continue;
-        uint32_t rl_rev = g_RL[pV] / 10;
-        if (rl_rev == 0) rl_rev = 680;
-        uint32_t r_rev = (uint32_t)(((uint64_t)rl_rev * 100ULL * (uint32_t)(rvV - rvG)) / (uint64_t)rvG);
-
-        // Bidirectional agreement (like the resistor check in analyze_data)
-        uint32_t mx = (r_fwd > r_rev) ? r_fwd : r_rev;
-        uint32_t df = (r_fwd > r_rev) ? (r_fwd - r_rev) : (r_rev - r_fwd);
-        if (mx > 0 && ((uint64_t)df * 100ULL / mx) < 35) {
-            uint32_t rAvg = (r_fwd + r_rev) / 2;
-            if (rAvg < bestR) { bestR = rAvg; bestA = pV; bestB = pG; }
-        }
-    }
-    if (bestA == 255) return false;
-    *outA = bestA;
-    *outB = bestB;
-    *outRdc100 = bestR;
-    return true;
-}
-
-// Kick-duration ladders. Each kick overwrites the tank state, so the ladder
-// simply looks for the attempt with the strongest ring. All durations are
-// safe: the 680 ohm return path caps the coil current at ~4.7 mA. Slow
-// captures cap the kick at half the window so the ring still fits in.
-static const uint32_t LC_FAST_KICKS[4] = {2, 8, 32, 128};
-static const uint32_t LC_SLOW_KICKS[3] = {8, 300, 2000};
-static const uint32_t LC_SLOW_FS[3] = {800, 100, 25};
-
-static bool lc_measure(uint8_t pA, uint8_t pB, uint32_t rdc100) {
-    memset(&g_lc_wave, 0, sizeof(g_lc_wave));
-    g_lc_wave_ready = false;
-    #if defined(ARDUINO_ARCH_STM32)
-    lc_dwt_init();
-    #endif
-    set_probe_hiz(0);
-    set_probe_hiz(1);
-    set_probe_hiz(2);
-
-    LcHumps best;
-    memset(&best, 0, sizeof(best));
-    uint32_t bestFs = 2800;
-    uint32_t bestKick = 8;
-    uint32_t bestScore = 0;
-
-    uint32_t f1 = 0, f2 = 0, f3 = 0;
-    uint16_t spacing = 0;
-    bool aliasPath = false;
-    bool haveRing = false;
-
-    // ---- Stage 1: fast ring search at 2800 kS/s (366 us window) ----
-    // Detectable down to ~3 crossings per window (f0 >= ~8 kHz); spacing
-    // >= 2 samples (f0 <= fs/2) is resolved directly, faster rings fold and
-    // take the alias path.
-    for (int k = 0; k < 4; k++) {
-        lc_capture(pA, pB, LC_FAST_KICKS[k], 2800, LC_WAVE_N);
-        LcHumps h;
-        uint32_t fv = 0;
-        uint16_t sp = 0;
-        if (lc_analyze_capture(g_lc_wave_buf, LC_WAVE_N, &h, 2800, &fv, &sp)) {
-            uint32_t score = (uint32_t)h.n * 4096UL + h.peak;
-            if (score > bestScore) {
-                best = h;
-                bestFs = 2800;
-                bestKick = LC_FAST_KICKS[k];
-                bestScore = score;
-                f1 = fv;
-                spacing = sp;
-            }
-        }
-    }
-
-    if (f1 > 0) {
-        haveRing = true;
-        // Same deterministic kick for the extra rates -> same ring.
-        if (spacing >= 2) {
-            // Resolved ring: confirm at a second rate.
-            lc_capture(pA, pB, bestKick, 2400, LC_WAVE_N);
-            LcHumps h2;
-            uint32_t fv = 0;
-            uint16_t sp = 0;
-            if (lc_analyze_capture(g_lc_wave_buf, LC_WAVE_N, &h2, 2400, &fv, &sp)) {
-                f2 = fv;
-                uint32_t hi = (f2 > f1) ? f2 : f1;
-                uint32_t lo = (f2 > f1) ? f1 : f2;
-                if (lo > 0 && (hi - lo) * 100 / hi > 7) {
-                    // Rates disagree: gather a third rate for the host.
-                    aliasPath = true;
-                }
-            }
-            if (aliasPath) {
-                lc_capture(pA, pB, bestKick, 2000, LC_WAVE_N);
-                LcHumps h3;
-                uint32_t fv3 = 0;
-                uint16_t sp3 = 0;
-                if (lc_analyze_capture(g_lc_wave_buf, LC_WAVE_N, &h3, 2000, &fv3, &sp3)) f3 = fv3;
-            }
-        } else {
-            // Ring faster than fs/2: folded. Two extra rates let the host
-            // resolve the true frequency (deterministic ring, same kick).
-            aliasPath = true;
-            lc_capture(pA, pB, bestKick, 2400, LC_WAVE_N);
-            LcHumps h2;
-            uint32_t fv = 0;
-            uint16_t sp = 0;
-            if (lc_analyze_capture(g_lc_wave_buf, LC_WAVE_N, &h2, 2400, &fv, &sp)) f2 = fv;
-            lc_capture(pA, pB, bestKick, 2000, LC_WAVE_N);
-            LcHumps h3;
-            uint32_t fv3 = 0;
-            uint16_t sp3 = 0;
-            if (lc_analyze_capture(g_lc_wave_buf, LC_WAVE_N, &h3, 2000, &fv3, &sp3)) f3 = fv3;
-        }
-    }
-
-    // ---- Stage 2: slow ring ladder (no ring inside the 366 us window) ----
-    // Bands (f0 >= 3/window for 3 crossings, f0 <= fs/2 resolved):
-    //   800 kS/s: 2.3 kHz .. 400 kHz | 100 kS/s: 290 Hz .. 50 kHz | 25 kS/s: 73 Hz .. 12.5 kHz
-    if (!haveRing) {
-        for (int s = 0; s < 3 && !haveRing; s++) {
-            for (int k = 0; k < 3; k++) {
-                uint32_t kick = LC_SLOW_KICKS[k];
-                uint32_t windowUs = (uint32_t)LC_WAVE_N * 1000000UL / (LC_SLOW_FS[s] * 1000UL);
-                if (kick > windowUs / 2) kick = windowUs / 2;
-                lc_capture(pA, pB, kick, LC_SLOW_FS[s], LC_WAVE_N);
-                LcHumps h;
-                uint32_t fv = 0;
-                uint16_t sp = 0;
-                if (lc_analyze_capture(g_lc_wave_buf, LC_WAVE_N, &h, LC_SLOW_FS[s], &fv, &sp)) {
-                    if (sp >= 2) {
-                        best = h;
-                        bestFs = LC_SLOW_FS[s];
-                        bestKick = kick;
-                        f1 = fv;
-                        spacing = sp;
-                        haveRing = true;
-                        aliasPath = false;
-                        break;
-                    }
-                    // Too fast for this rate (cannot happen below fs=800 in
-                    // practice): keep it as waveform material and continue.
-                    uint32_t score = (uint32_t)h.n * 4096UL + h.peak;
-                    if (score > bestScore) {
-                        best = h;
-                        bestFs = LC_SLOW_FS[s];
-                        bestKick = kick;
-                        bestScore = score;
-                    }
-                }
-            }
-        }
-    }
-
-    if (!haveRing) return false;
-
-    // Refill the waveform buffer with the best ring: the same deterministic
-    // kick reproduces the same ring, so no second capture buffer is needed
-    // even though later attempts may have reused the buffer since.
-    lc_capture(pA, pB, bestKick, bestFs, LC_WAVE_N);
-
-    // Waveform packet material: the best capture, its spacing and decay.
-    bool sigClipped = false;
-    uint32_t sig1000 = lc_hump_sigma(&best, bestFs, &sigClipped);
-    bool weak = (best.peak < 300);
-
-    g_lc_wave.fsKHz = bestFs;
-    g_lc_wave.f0rawHz = f1;
-    g_lc_wave.sig_x1000 = sig1000;
-    g_lc_wave.flags = (sig1000 ? LC_FLAG_SIGMA_VALID : 0) |
-                      (aliasPath ? LC_FLAG_ALIAS : 0) |
-                      (weak ? LC_FLAG_WEAK : 0) |
-                      (sigClipped ? LC_FLAG_CLIPPED : 0);
-    g_lc_wave.rdc_x100 = rdc100;
-    g_lc_wave.n = LC_WAVE_N;
-    g_lc_wave_ready = true;
-
-    // value1..3 = the raw ring estimates at 2800/2400/2000 kS/s (slow path:
-    // value1 only, taken at fsWave). The host resolves an aliased f0 and
-    // solves L/C from sigma + Rdc + f0.
-    final_result.type = COMP_LC_RESONANT;
-    final_result.pinA = pA;
-    final_result.pinB = pB;
-    final_result.pinC = 3 - (pA + pB);
-    final_result.value1 = f1;
-    final_result.value2 = f2;
-    final_result.value3 = f3;
-    final_result.flags = g_lc_wave.flags;
-    final_result.vloss_x10 = 0;
-
-    discharge_probes_completely(pA, pB);
-    return true;
-}
+// LC measurement lives on the host now: it runs an FR (CMD_FR_*) sweep
+// through TP2->TP1 and finds the resonance dip there. No LC engine here.
 
 static void analyze_data() {
     memset(&final_result, 0, sizeof(final_result));
@@ -1411,8 +975,10 @@ static void analyze_data() {
             final_result.pinA = pA;
             final_result.pinB = common;
             final_result.pinC = pC;
-            final_result.value1 = min1_val * 100;
-            final_result.value2 = min2_val * 100;
+            // r_vals are already in ohm*100 (same unit as the single-resistor
+            // path); multiplying again displayed dual resistors 100x too large.
+            final_result.value1 = min1_val;
+            final_result.value2 = min2_val;
             return;
         }
     }
@@ -1723,7 +1289,7 @@ static uint16_t measure_esr(uint8_t probeA, uint8_t probeB, uint32_t c_pf, uint3
     uint32_t maskA = comp_probe_rl_mask(probeA);
     uint32_t maskB = comp_probe_rl_mask(probeB);
 
-    const uint32_t CYC_PER_US = 84; // 84 MHz core
+    const uint32_t CYC_PER_US = MT_SYSCLK_HZ / 1000000UL;
     uint32_t half_ticks = half_us * CYC_PER_US;
     uint32_t quad_ticks = 4 * CYC_PER_US; // budget for A,B,B,A fast reads
     uint32_t pair_ticks = 2 * CYC_PER_US; // budget for A,B fast reads
@@ -1924,24 +1490,6 @@ bool comp_tester_get_esr_table_packet(uint8_t* out, uint8_t outSize, uint8_t* ou
     return true;
 }
 
-// One-shot LC ring capture accessor for PKT_COMP_LC_WAVE (consumed on read).
-// *samples points into the internal capture buffer (little-endian u16), so
-// the sketch can stream it without a staging copy.
-bool comp_tester_get_lc_wave(uint32_t* fsWaveKHz, uint32_t* f0rawHz, uint32_t* sig_x1000,
-                             uint16_t* flags, uint32_t* rdc_x100, uint16_t* n,
-                             const uint16_t** samples) {
-    if (!g_lc_wave_ready) return false;
-    if (fsWaveKHz) *fsWaveKHz = g_lc_wave.fsKHz;
-    if (f0rawHz) *f0rawHz = g_lc_wave.f0rawHz;
-    if (sig_x1000) *sig_x1000 = g_lc_wave.sig_x1000;
-    if (flags) *flags = g_lc_wave.flags;
-    if (rdc_x100) *rdc_x100 = g_lc_wave.rdc_x100;
-    if (n) *n = g_lc_wave.n;
-    if (samples) *samples = g_lc_wave_buf;
-    g_lc_wave_ready = false;
-    return true;
-}
-
 // ============ STM32 RC Time Constant Capacitor Measurement ============
 static bool measure_capacitor(uint8_t probeA, uint8_t probeB, uint16_t* out_vloss) {
     if (out_vloss) *out_vloss = 0;
@@ -1998,9 +1546,11 @@ static bool measure_capacitor(uint8_t probeA, uint8_t probeB, uint16_t* out_vlos
         
         // If v_share dropped significantly compared to v_zero, there is a capacitor!
         if (v_share > 20 && v_share < (v_zero - 20)) {
-            // Internal holding cap (ADC + MUX) is empirically around 10.4pF based on 32pF test.
-            // Constant = 10.4pF * 4095 * 10 = ~425000
-            uint32_t c_pf_x10 = (425000UL / v_share) - (425000UL / v_zero);
+            // Internal holding cap (ADC + MUX) effective ~14.4pF: calibrated
+            // against a 220pF part (read 159pF with the old 10.4pF constant,
+            // a pure 0.72x scale error -- charge sharing is linear in Csh).
+            // Constant = 14.4pF * 4095 * 10 ~= 590000
+            uint32_t c_pf_x10 = (590000UL / v_share) - (590000UL / v_zero);
 
             // Allow reporting up to ~8000pF in this mode (covers power MOSFET Cg).
             if (c_pf_x10 > 2 && c_pf_x10 < 80000) {
@@ -2468,27 +2018,12 @@ void comp_tester_loop() {
             break;
             
         case STATE_ANALYZE:
-            // ---- LC mode (tester_mode == 2): resonant tank measurement ----
+            // ---- LC mode (tester_mode == 2): PWM sweep resonance + curve packet ----
             // Try the tank first; if nothing rings, fall through to the
             // standard auto analysis on the same scan data (a plain coil
             // becomes an inductor, a lone capacitor a capacitor, ...).
-            if (tester_mode == 2) {
-                uint8_t lcA = 255, lcB = 255;
-                uint32_t lcRdc100 = 0;
-                if (lc_pick_pair(&lcA, &lcB, &lcRdc100) && lc_measure(lcA, lcB, lcRdc100)) {
-                    result_ready = true;
-                    state = STATE_DONE;
-                    break;
-                }
-            }
-            // Run the full analysis in every mode. Previously pF mode
-            // (tester_mode == 1) skipped all transistor checks entirely and
-            // could literally report a transistor as a small capacitor.
-            // measure_capacitor() itself still limits to Range 0 charge
-            // sharing in that mode, and the clamp rejection there keeps
-            // forward-biased junctions from being reported as ~30 pF "caps".
             analyze_data();
-            
+
             // Targeted capacitor measurement. Prefer probe pairs that already showed
             // capacitive decay during the scan; fall back to all pairs if the
             // scan flagged nothing (e.g. ultra-small caps in charge-sharing mode).
@@ -2594,7 +2129,7 @@ void comp_tester_loop() {
                 
                 tester_mode = old_mode;
             }
-            
+
             result_ready = true;
             state = STATE_DONE;
             break;

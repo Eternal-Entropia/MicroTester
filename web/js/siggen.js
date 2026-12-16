@@ -82,7 +82,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (lblSigTLow)   lblSigTLow.innerText   = formatTime(tLowSec);
 
             // Compute Timer PWM Resolution (STM32 Timer Clock = 84 MHz)
-            const resSteps = Math.max(2, Math.floor(84000000 / freq));
+            const resSteps = Math.max(2, Math.floor(MT_PCLK2_HZ / freq));
             const resBits  = Math.log2(resSteps).toFixed(1);
             const stepPct  = (100.0 / resSteps);
             const fmtPct   = stepPct < 0.01 ? stepPct.toFixed(4) : (stepPct < 1 ? stepPct.toFixed(2) : stepPct.toFixed(1));
@@ -337,7 +337,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const bits = parseInt(btn.getAttribute('data-res'));
             if (bits && cfgSigFreq) {
                 const targetSteps = Math.pow(2, bits);
-                const freqHz = Math.round(84000000 / targetSteps);
+                const freqHz = Math.round(MT_PCLK2_HZ / targetSteps);
                 cfgSigFreq.value = freqHz;
                 if (cfgSigFreqRange) cfgSigFreqRange.value = Math.log10(freqHz);
                 updateCalculationsAndPreview();

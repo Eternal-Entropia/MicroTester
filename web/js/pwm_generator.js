@@ -375,7 +375,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const bits = parseInt(btn.getAttribute('data-res'));
             if (bits && cfgSigFreq) {
                 const targetSteps = Math.pow(2, bits);
-                const freqHz = Math.round(84000000 / targetSteps);
+                const freqHz = Math.round(MT_SYSCLK_HZ / targetSteps);
                 const snapped = quantizeFreq(freqHz);
                 cfgSigFreq.value = snapped;
                 if (cfgSigFreqRange) cfgSigFreqRange.value = Math.log10(snapped);
@@ -549,7 +549,7 @@ document.addEventListener('DOMContentLoaded', () => {
     //   real       = 84e6 / (psc_factor * ticks)
     // Every PWM pin here sits on TIM1/2/3/4, all clocked at 2x APB = 84 MHz on
     // F401, so this function predicts the firmware output to the last Hz.
-    const SIG_TIM_CLK = 84000000;
+    const SIG_TIM_CLK = MT_PCLK2_HZ;
     // Exact firmware split for a requested frequency: prescaler factor and
     // CCR-granularity ticks. setOverflow HERTZ_FORMAT computes
     //   period_cyc = floor(84e6 / Hz);  psc = floor(pc / 65536) + 1;

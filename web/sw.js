@@ -1,5 +1,5 @@
 // MicroTester Progressive Web App - Service Worker
-const CACHE_NAME = 'microtester-v1.6';
+const CACHE_NAME = 'microtester-v1.7';
 
 const ASSETS_TO_CACHE = [
   './',

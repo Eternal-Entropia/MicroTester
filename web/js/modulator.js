@@ -6,7 +6,7 @@
 document.addEventListener('DOMContentLoaded', () => {
     const FS = 32000;                  // must match MOD_FS in modulator.h
     const PH_UNIT = 4294967296 / FS;   // phase increment per Hz (2^32 * f / FS)
-    const TIMER_CLK = 84000000;        // duty-resolution estimate (APB2 timers, same as siggen)
+    const TIMER_CLK = MT_PCLK2_HZ;        // duty-resolution estimate (APB2 timers, same as siggen)
 
     // --- UI references ---
     const $ = (id) => document.getElementById(id);

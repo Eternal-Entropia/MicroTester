@@ -193,9 +193,9 @@ void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits
     s_aud_cap = SDR_AUD_RING / s_aud_bps;
     s_snap_cap = 2048u / s_aud_bps;                      // 1024 int8 pairs / 512 int16 pairs
 
-    s_tim_period = 84000000UL / ((uint32_t)fsKHz * 1000UL);
+    s_tim_period = MT_TIM2CLK_HZ / ((uint32_t)fsKHz * 1000UL);
     if (s_tim_period < 2) s_tim_period = 2;
-    s_fs_hz = 84000000UL / s_tim_period;
+    s_fs_hz = MT_SYSCLK_HZ / s_tim_period;
 
     // Reset DSP state
     s_nco_phase = 0;

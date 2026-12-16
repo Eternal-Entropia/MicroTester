@@ -1,4 +1,5 @@
 #include "adc_sampler.h"
+#include "protocol.h"
 #include "shared_mem.h"
 #include "sigma_delta_dac.h"
 #include "sdr_rx.h"
@@ -211,7 +212,7 @@ void adc_sampler_start(AdcConfig config) {
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
     TIM2->CR1 = 0;
     
-    uint32_t timerClock = 84000000;
+    uint32_t timerClock = MT_TIM2CLK_HZ;
     uint32_t rateHz;
     if (currentConfig.isOscilloscope) {
         rateHz = currentConfig.rateKHz * 1000;
@@ -263,7 +264,7 @@ void adc_sampler_start(AdcConfig config) {
         ADC1->SQR3 = channel;                 // Set channel ONCE
         ADC1->CR2 = ADC_CR2_ADON;             // Software trigger only
 
-        uint32_t cpuFreq = 84000000UL;
+        uint32_t cpuFreq = MT_SYSCLK_HZ;
         #if defined(SystemCoreClock) && SystemCoreClock > 0
         cpuFreq = SystemCoreClock;
         #elif defined(F_CPU) && F_CPU > 0
@@ -372,7 +373,7 @@ void adc_sampler_capture_arm(uint8_t pinIndex, uint16_t* outBuf, uint16_t count,
     
     TIM2->CR1 = 0;
     TIM2->PSC = 0;
-    uint32_t timerClk = 84000000;
+    uint32_t timerClk = MT_TIM2CLK_HZ;
     uint32_t arr = (timerClk / (rateKHz * 1000)) - 1;
     TIM2->ARR = arr;
     // Start the sampling grid at a per-burst phase: the first sample is taken on

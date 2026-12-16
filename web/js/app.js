@@ -12,6 +12,18 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // Reset all site data (bottom of Settings): clears calibrations,
+    // offsets and every setting stored in localStorage, then reloads.
+    const btnResetAllData = document.getElementById('btnResetAllData');
+    if (btnResetAllData) {
+        btnResetAllData.addEventListener('click', () => {
+            if (!confirm('Reset ALL saved data for this site?\n\nThis clears all calibrations (VDDA, RL/RH, offsets, FR reference curves) and all settings stored on this browser, then reloads the page.\n\nThis cannot be undone.')) return;
+            try { localStorage.clear(); } catch (e) { /* storage unavailable */ }
+            try { sessionStorage.clear(); } catch (e) { /* storage unavailable */ }
+            location.reload();
+        });
+    }
+
     // 0. Sidebar Collapse Toggle
     const btnToggleSidebar = document.getElementById('btnToggleSidebar');
     const sidebar = document.getElementById('sidebar');

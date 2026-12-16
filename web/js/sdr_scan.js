@@ -79,8 +79,8 @@
 
     /** The real ADC rate: the firmware sets ARR = floor(84 MHz / fsHz) - 1. */
     function actualFsHz(fsKHz) {
-        const period = Math.max(2, Math.floor(84000000 / (fsKHz * 1000)));
-        return 84000000 / period;
+        const period = Math.max(2, Math.floor(MT_TIM2CLK_HZ / (fsKHz * 1000)));
+        return MT_TIM2CLK_HZ / period;
     }
 
     // CIC (N=3, decimation R) power gain at channel-output frequency g:

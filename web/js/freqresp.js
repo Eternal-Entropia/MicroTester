@@ -9,6 +9,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const FR_MODE_DIRECT = 0;
     const FR_MODE_DIODE = 1;
     const FR_MODE_SINE = 2;
+    const FR_MODE_DIRECT470 = 3;   // Direct copy, TP1 return via RH 470k instead of RL 680
+    const FR_MODE_DIRECT8 = 4;     // Legacy Direct: PA8 meander -> DUT -> PB0 (header pins)
 
     const FR_OUT_PIN = 0;
     const FR_IN_PIN = 7;
@@ -24,9 +26,9 @@ document.addEventListener('DOMContentLoaded', () => {
         inPin: 7,
         fmin: 20,
         fmax: 1000000,
-        n: 96,
-        oversample: 16,
-        mode: 'sine',
+        n: 256,
+        oversample: 128,
+        mode: 'direct',
         viewMode: 'gain', // 'gain' (АЧХ), 'phase' (ФЧХ), 'both' (Боде)
         calFmin: 0,
         calFmax: 0,
@@ -61,6 +63,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnStop = document.getElementById('btnFrStop');
     const btnCalibDiode = document.getElementById('btnFrCalibDiode');
     const btnCalibDirect = document.getElementById('btnFrCalibDirect');
+    const btnCalibDirect470 = document.getElementById('btnFrCalibDirect470');
+    const btnCalibDirect8 = document.getElementById('btnFrCalibDirect8');
     const btnCalibSine = document.getElementById('btnFrCalibSine');
     const btnCalibReset = document.getElementById('btnFrCalibReset');
     const frCalibStatus = document.getElementById('frCalibStatus');
@@ -98,6 +102,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function normalizeMode(m) {
         if (m === 'sine' || m === FR_MODE_SINE || m === 2 || m === '2') return FR_MODE_SINE;
+        if (m === 'direct470' || m === FR_MODE_DIRECT470 || m === 3 || m === '3') return FR_MODE_DIRECT470;
+        if (m === 'direct8' || m === FR_MODE_DIRECT8 || m === 4 || m === '4') return FR_MODE_DIRECT8;
         if (m === 'direct' || m === FR_MODE_DIRECT || m === 0 || m === '0') return FR_MODE_DIRECT;
         return FR_MODE_DIODE;
     }
@@ -140,14 +146,14 @@ document.addEventListener('DOMContentLoaded', () => {
     function snapPwmFreq(f) {
         if (!isFinite(f) || f <= 0) return f;
         f = Math.min(42000000, Math.max(1, Math.round(f)));
-        const period = Math.floor(84000000 / f);
+        const period = Math.floor(MT_PCLK2_HZ / f);
         let best = f, bestErr = Infinity;
         // Neighbouring ARR values bracket the request; pick the closer one
         // (floor alone would always jump to the higher frequency).
         for (let p = Math.max(2, period - 1); p <= period + 1; p++) {
             const presc = Math.floor(p / 65536) + 1;
             const ticks = Math.max(1, Math.floor(p / presc));
-            const hw = Math.round(84000000 / (ticks * presc));
+            const hw = Math.round(MT_PCLK2_HZ / (ticks * presc));
             const err = Math.abs(hw - f);
             if (err < bestErr) { bestErr = err; best = hw; }
         }
@@ -174,7 +180,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const f = Math.round(fmin + (fmax - fmin) * i / (N - 1));
                 pts.push(f);
             }
-        } else if (m === FR_MODE_DIRECT) {
+        } else if (m === FR_MODE_DIRECT || m === FR_MODE_DIRECT470 || m === FR_MODE_DIRECT8) {
             const baseGrid = [
                 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
                 20000, 50000, 100000, 200000, 300000, 400000, 500000,
@@ -200,7 +206,7 @@ document.addEventListener('DOMContentLoaded', () => {
             let val = 1536;
             if (m === FR_MODE_SINE) {
                 val = Math.round(1536 / Math.sqrt(1 + Math.pow(f / 1500000, 2)));
-            } else if (m === FR_MODE_DIRECT) {
+            } else if (m === FR_MODE_DIRECT || m === FR_MODE_DIRECT470 || m === FR_MODE_DIRECT8) {
                 val = 2048;
             } else {
                 val = 2500;
@@ -214,7 +220,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function ensureDefaultRefs() {
-        const modes = [FR_MODE_SINE, FR_MODE_DIRECT, FR_MODE_DIODE];
+        const modes = [FR_MODE_SINE, FR_MODE_DIRECT, FR_MODE_DIRECT470, FR_MODE_DIRECT8, FR_MODE_DIODE];
         for (const m of modes) {
             const hasMode = state.ref.some(p => normalizeMode(p.mode) === m);
             if (!hasMode) {
@@ -292,6 +298,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function modeName(m) {
         const nm = normalizeMode(m);
+        if (nm === FR_MODE_DIRECT8) return 'Direct8';
+        if (nm === FR_MODE_DIRECT470) return 'Direct';
         if (nm === FR_MODE_DIRECT) return 'Direct';
         if (nm === FR_MODE_SINE) return 'Sine';
         return 'Diode';
@@ -321,6 +329,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function chooseMode(freq) {
+        if (state.mode === 'direct8') return FR_MODE_DIRECT8;
+        if (state.mode === 'direct470') return FR_MODE_DIRECT470;
         if (state.mode === 'direct') return FR_MODE_DIRECT;
         if (state.mode === 'sine') return FR_MODE_SINE;
         return FR_MODE_DIODE;
@@ -357,7 +367,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function sendFrStart() {
         stopOtherInstruments();
-        const limit = 1000000;
+        const limit = MT_FR_DIRECT_LIMIT_HZ;
         const over = (state.oversample !== undefined) ? (state.oversample >>> 0) : 16;
         await microTester.sendCommand(CMD_FR_START, new Uint8Array([
             state.outPin, state.inPin,
@@ -372,7 +382,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // The firmware echoes the same value in PKT_FR_DATA, so calibration
         // and DUT points are keyed by this hardware frequency automatically.
         const nm = normalizeMode(mode);
-        if (freq > 0 && (nm === FR_MODE_DIRECT || nm === FR_MODE_DIODE)) {
+        if (freq > 0 && (nm === FR_MODE_DIRECT || nm === FR_MODE_DIRECT470 || nm === FR_MODE_DIRECT8 || nm === FR_MODE_DIODE)) {
             freq = snapPwmFreq(freq);
         }
         if (!timeoutMs) {
@@ -443,6 +453,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (btnSweepBode) btnSweepBode.disabled = state.busy;
         if (btnCalibDiode) btnCalibDiode.disabled = state.busy;
         if (btnCalibDirect) btnCalibDirect.disabled = state.busy;
+        if (btnCalibDirect470) btnCalibDirect470.disabled = state.busy;
+        if (btnCalibDirect8) btnCalibDirect8.disabled = state.busy;
         if (btnCalibSine) btnCalibSine.disabled = state.busy;
         if (btnStop) btnStop.disabled = !state.busy;
     }
@@ -1000,10 +1012,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const titleStr = isPhaseOnly ? 'Phase Response' : (isBoth ? 'Bode Plot (Gain & Phase)' : 'Frequency Response');
             ctx.fillText(`${titleStr} · Planned ${fmtHz(fmin)} → ${fmtHz(fmax)}`, padL + plotW / 2, boxY + 22);
 
-            const genPin = (state.mode === 'sine') ? 'PB5 (DAC)' : 'PA8 (PWM Meander)';
+            const genPin = (state.mode === 'sine') ? 'PB5 (DAC)' : ((state.mode === 'direct' || state.mode === 'direct470') ? 'TP2 (PA6 PWM)' : 'PA8 (PWM Meander)');
+            const sensePin = (state.mode === 'direct' || state.mode === 'direct470') ? 'TP1 (PA7 ADC)' : 'PB0 (ADC)';
             ctx.fillStyle = '#94a3b8';
             ctx.font = '11px JetBrains Mono, monospace';
-            ctx.fillText(`Connect DUT to ${genPin} & PB0 (ADC) · Click Sweep`, padL + plotW / 2, boxY + 42);
+            ctx.fillText(`Connect DUT to ${genPin} & ${sensePin} · Click Sweep`, padL + plotW / 2, boxY + 42);
             ctx.textAlign = 'left';
         }
 
@@ -1510,9 +1523,9 @@ document.addEventListener('DOMContentLoaded', () => {
             frCalibZeroVal.innerText = (state.zero.diode > 0) ? state.zero.diode : '0';
         }
         if (frCalibRefVal) {
-            const cntGain = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0 };
-            const cntPhase = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0 };
-            const isDef = { [FR_MODE_DIRECT]: true, [FR_MODE_DIODE]: true, [FR_MODE_SINE]: true };
+            const cntGain = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIRECT470]: 0, [FR_MODE_DIRECT8]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0 };
+            const cntPhase = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIRECT470]: 0, [FR_MODE_DIRECT8]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0 };
+            const isDef = { [FR_MODE_DIRECT]: true, [FR_MODE_DIRECT470]: true, [FR_MODE_DIRECT8]: true, [FR_MODE_DIODE]: true, [FR_MODE_SINE]: true };
             for (const p of state.ref) {
                 const m = normalizeMode(p.mode);
                 if (p.value !== undefined) cntGain[m] = (cntGain[m] || 0) + 1;
@@ -1521,6 +1534,8 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             frCalibRefVal.innerText = `Sine: Gain ${cntGain[FR_MODE_SINE]} / Phase ${cntPhase[FR_MODE_SINE]} pts (${isDef[FR_MODE_SINE] ? 'Def' : 'Cal'})`
                 + ` | Direct: Gain ${cntGain[FR_MODE_DIRECT]} / Phase ${cntPhase[FR_MODE_DIRECT]} pts (${isDef[FR_MODE_DIRECT] ? 'Def' : 'Cal'})`
+                + ` | Direct470: Gain ${cntGain[FR_MODE_DIRECT470]} / Phase ${cntPhase[FR_MODE_DIRECT470]} pts (${isDef[FR_MODE_DIRECT470] ? 'Def' : 'Cal'})`
+                + ` | Direct8: Gain ${cntGain[FR_MODE_DIRECT8]} / Phase ${cntPhase[FR_MODE_DIRECT8]} pts (${isDef[FR_MODE_DIRECT8] ? 'Def' : 'Cal'})`
                 + ` | Diode: Gain ${cntGain[FR_MODE_DIODE]} pts (${isDef[FR_MODE_DIODE] ? 'Def' : 'Cal'})`;
         }
         if (frCalibStatus) {
@@ -1544,6 +1559,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const idMap = {
             [FR_MODE_SINE]: 'frCalibPointsSine',
             [FR_MODE_DIRECT]: 'frCalibPointsDirect',
+            [FR_MODE_DIRECT470]: 'frCalibPointsDirect470',
+            [FR_MODE_DIRECT8]: 'frCalibPointsDirect8',
             [FR_MODE_DIODE]: 'frCalibPointsDiode'
         };
         const el = document.getElementById(idMap[normalizeMode(mode)]);
@@ -1574,7 +1591,7 @@ document.addEventListener('DOMContentLoaded', () => {
         state.calFmax = (calModeNum === FR_MODE_DIODE) ? 42000000 : 1000000;
         const customPoints = (pointsOverride && pointsOverride >= 4) ? pointsOverride : frCalibPointsFor(calModeNum);
         state.calN = (customPoints > 0) ? customPoints : ((calModeNum === FR_MODE_SINE) ? 1024 : ((calModeNum === FR_MODE_DIODE) ? 53 : 40));
-        state.calMode = (calModeNum === FR_MODE_SINE) ? 'sine' : ((calModeNum === FR_MODE_DIRECT) ? 'direct' : 'diode');
+        state.calMode = (calModeNum === FR_MODE_SINE) ? 'sine' : ((calModeNum === FR_MODE_DIRECT8) ? 'direct8' : ((calModeNum === FR_MODE_DIRECT470) ? 'direct470' : ((calModeNum === FR_MODE_DIRECT) ? 'direct' : 'diode')));
 
         const modal = document.getElementById('modalFrCalib');
         const modalTitle = document.getElementById('frModalTitle');
@@ -1605,8 +1622,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const getStepDesc = (step) => {
             if (calModeNum === FR_MODE_SINE) {
                 return `Connect <strong>DAC OUT (PB5) directly to PB0 (ADC input)</strong> with a jumper wire.<br><strong style="color:#f59e0b;">Do NOT connect the DUT yet</strong> (leave open to GND).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using the Sigma-Delta DAC (PB5) and Goertzel detector (PB0). Zero offset is not required.</span>`;
-            } else if (calModeNum === FR_MODE_DIRECT) {
-                return `Connect <strong>PA8 (Square Wave Meander Out) directly to PB0 (ADC input)</strong> with a jumper wire (bypass DUT).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using PA8 meander generator and PB0 Goertzel detector.</span>`;
+            } else if (calModeNum === FR_MODE_DIRECT8) {
+                return `Connect <strong>PA8 (Square Wave Meander Out) directly to PB0 (ADC input)</strong> with a jumper wire (bypass DUT to GND side).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using PA8 meander generator and PB0 Goertzel detector.</span>`;
+            } else if (calModeNum === FR_MODE_DIRECT || calModeNum === FR_MODE_DIRECT470) {
+                return `Connect <strong>TP2 (PA6 Square Wave Meander Out) directly to TP1 (PA7 ADC input)</strong> with a jumper wire (bypass DUT).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using TP2 meander generator and TP1 Goertzel detector.</span>`;
             } else {
                 if (step === 1) {
                     return `Step 1 of 2: Please disconnect <strong>PA8</strong> from the diode detector probe (leave open circuit / no signal) to measure the diode detector zero DC offset.<br><span style="color:#94a3b8; font-size:12px;">This measures the zero-signal DC baseline of your detector.</span>`;
@@ -1796,16 +1815,27 @@ document.addEventListener('DOMContentLoaded', () => {
                                     <div>• Calibrated Points: <strong>Gain: ${fresh.length} pts, Phase: ${fresh.length} pts</strong></div>
                                     <div style="margin-top: 8px; color: #38bdf8; font-size: 11px;">Calibration stored. Connect your DUT between PB5 and PB0 and click "Gain Sweep", "Phase Sweep", or "Bode (Both)"!</div>
                                 `;
-                            } else if (calModeNum === FR_MODE_DIRECT) {
+                            } else if (calModeNum === FR_MODE_DIRECT8) {
                                 detailsHtml = `
-                                    <div style="color: #4ade80; font-weight: bold; margin-bottom: 8px;">Universal Direct FR/PR Calibration Complete!</div>
-                                    <div>• Mode: <strong>Direct Meander (10 Hz – 1.00 MHz)</strong></div>
+                                    <div style="color: #4ade80; font-weight: bold; margin-bottom: 8px;">Universal Direct8 FR/PR Calibration Complete!</div>
+                                    <div>• Mode: <strong>Direct8 Meander PA8→PB0 (10 Hz – 1.00 MHz)</strong></div>
                                     <div>• Calibrated Target: <strong>${targetLabel}</strong></div>
                                     <div>• Generator Output: <strong>PA8 (TIM1_CH1 Meander 50%)</strong></div>
                                     <div>• Input: <strong>PB0 (ADC Goertzel)</strong></div>
                                     <div>• Reference Baselines: <strong>Gain 0.0 dB / Phase 0.0°</strong></div>
                                     <div>• Calibrated Points: <strong>Gain: ${fresh.length} pts, Phase: ${fresh.length} pts</strong></div>
-                                    <div style="margin-top: 8px; color: #38bdf8; font-size: 11px;">Calibration stored. Connect your DUT between PA8 and PB0 and click "Gain Sweep", "Phase Sweep", or "Bode (Both)"!</div>
+                                    <div style="margin-top: 8px; color: #38bdf8; font-size: 11px;">Calibration stored. Connect your DUT between PA8 and PB0 (other end to GND) and click "Gain Sweep", "Phase Sweep", or "Bode (Both)"!</div>
+                                `;
+                            } else if (calModeNum === FR_MODE_DIRECT || calModeNum === FR_MODE_DIRECT470) {
+                                detailsHtml = `
+                                    <div style="color: #4ade80; font-weight: bold; margin-bottom: 8px;">Universal Direct FR/PR Calibration Complete!</div>
+                                    <div>• Mode: <strong>${calModeNum === FR_MODE_DIRECT470 ? 'Direct470 Meander' : 'Direct Meander'} (10 Hz – 1.00 MHz)</strong></div>
+                                    <div>• Calibrated Target: <strong>${targetLabel}</strong></div>
+                                    <div>• Generator Output: <strong>TP2 (PA6, TIM3_CH1 Meander 50%)</strong></div>
+                                    <div>• Input: <strong>TP1 (PA7 ADC Goertzel, via ${calModeNum === FR_MODE_DIRECT470 ? 'RH 470k' : '680Ω'} return)</strong></div>
+                                    <div>• Reference Baselines: <strong>Gain 0.0 dB / Phase 0.0°</strong></div>
+                                    <div>• Calibrated Points: <strong>Gain: ${fresh.length} pts, Phase: ${fresh.length} pts</strong></div>
+                                    <div style="margin-top: 8px; color: #38bdf8; font-size: 11px;">Calibration stored. Connect your DUT between TP2 (drive) and TP1 (sense, 680Ω to GND) and click "Gain Sweep", "Phase Sweep", or "Bode (Both)"!</div>
                                 `;
                             } else {
                                 detailsHtml = `
@@ -1942,6 +1972,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnStop) btnStop.addEventListener('click', stopSweep);
     if (btnCalibDiode) btnCalibDiode.addEventListener('click', () => runAutoCalibration('diode'));
     if (btnCalibDirect) btnCalibDirect.addEventListener('click', () => runAutoCalibration('direct'));
+    if (btnCalibDirect470) btnCalibDirect470.addEventListener('click', () => runAutoCalibration('direct470'));
+    if (btnCalibDirect8) btnCalibDirect8.addEventListener('click', () => runAutoCalibration('direct8'));
     if (btnCalibSine) btnCalibSine.addEventListener('click', () => runAutoCalibration('sine'));
     if (btnCalibReset) {
         btnCalibReset.addEventListener('click', () => {

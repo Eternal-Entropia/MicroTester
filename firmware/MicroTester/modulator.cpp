@@ -1,4 +1,5 @@
 #include "modulator.h"
+#include "protocol.h"
 #include <Arduino.h>
 #include <string.h>
 #include <math.h>
@@ -540,7 +541,7 @@ void modulator_start() {
     } else {
         // ---- Live sigma-delta bitstream path ----
         s_spiExp = (s_cfg.prescalerExp <= 5) ? 5 : 6;
-        s_bitrate = 84000000UL >> (s_spiExp + 1);
+        s_bitrate = MT_PCLK2_HZ >> (s_spiExp + 1);
         s_ringSize = (s_spiExp <= 5) ? MOD_RING_HQ : MOD_RING_STD;
         s_chunk = s_ringSize / 2;
 

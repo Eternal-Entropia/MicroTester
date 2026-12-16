@@ -3,6 +3,15 @@
 const MICROTESTER_VID = 0xCAFE; // Default TinyUSB VID
 
 // Protocol constants (mirror protocol.h)
+// MCU clocks -- mirror of firmware protocol.h MT_*_HZ (keep in sync).
+const MT_SYSCLK_HZ = 84000000;
+const MT_PCLK1_HZ = 42000000;
+const MT_PCLK2_HZ = 84000000;
+const MT_TIM2CLK_HZ = 84000000;
+const MT_ADC_CLK_HZ = 42000000;
+const MT_ADC_MAX_8B_HZ = 3818000;
+const MT_FR_DIRECT_LIMIT_HZ = 1000000;
+
 const CMD_VOLT_START    = 0x10;
 const CMD_VOLT_STOP     = 0x11;
 const CMD_VOLT_SET_BIAS = 0x14;
@@ -41,7 +50,6 @@ const PKT_VREF_DATA          = 0x20;
 const PKT_LOGIC_DATA         = 0x40;
 const PKT_COMP_RESULT        = 0x50;
 const PKT_COMP_ESR_TABLE     = 0x51;
-const PKT_COMP_LC_WAVE       = 0x52; // [fsWaveKHz(4)] [f0rawHz(4)] [sig_x1000(4)] [flags(2)] [rdc_x100(4)] [n(2)] [n x sample(2)]
 const PKT_FR_DATA            = 0x60;
 const PKT_SDR_WF             = 0x70; // [seq][meta][512 log-mag bins], meta bit0 = zone parity
 const PKT_SDR_AUDIO          = 0x71; // [seq][meta][int8 samples @ fs/32]

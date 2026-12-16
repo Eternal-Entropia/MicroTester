@@ -1,5 +1,12 @@
 // Component Tester Controller for MicroTester
 
+// LC FR sweep point count (20..5000, default 400) persisted from Settings
+function getLcFrPoints() {
+    const v = parseInt(localStorage.getItem('microtester_lc_fr_points'), 10);
+    if (isNaN(v)) return 400;
+    return Math.min(5000, Math.max(20, v));
+}
+
 // Oversampling (128..1024) persisted from the Settings panel
 function getCompOversample() {
     const v = parseInt(localStorage.getItem('microtester_comp_oversample'), 10);
@@ -61,6 +68,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnStop = document.getElementById('btnCompStop');
     const btnSmallCap = document.getElementById('btnSmallCap');
     const btnLcMode = document.getElementById('btnLcMode');
+    const btnLcSweep = document.getElementById('btnLcSweep');
     const lcKnownSel = document.getElementById('lcKnownSel');
     const lcKnownVal = document.getElementById('lcKnownVal');
     const lcKnownUnit = document.getElementById('lcKnownUnit');
@@ -103,6 +111,19 @@ document.addEventListener('DOMContentLoaded', () => {
             if (isNaN(v) || v < 128 || v > 1024) v = 128;
             cfgCompOversample.value = String(v);
             localStorage.setItem('microtester_comp_oversample', String(v));
+        });
+    }
+
+    // --- LC FR sweep points setting (Settings panel) ---
+    const cfgLcFrPoints = document.getElementById('cfgLcFrPoints');
+    if (cfgLcFrPoints) {
+        cfgLcFrPoints.value = String(getLcFrPoints());
+        cfgLcFrPoints.addEventListener('change', () => {
+            let v = parseInt(cfgLcFrPoints.value, 10);
+            if (isNaN(v)) v = 400;
+            v = Math.min(5000, Math.max(20, v));
+            cfgLcFrPoints.value = String(v);
+            localStorage.setItem('microtester_lc_fr_points', String(v));
         });
     }
 
@@ -264,7 +285,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
             testing = true;
             lastEsrTable = null;
-            lastLcWave = null;
             compRx = null;
             updateCompIndicator(true);
             statusEl.innerText = 'Testing...';
@@ -273,6 +293,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btnTest.disabled = true;
             if (btnSmallCap) btnSmallCap.disabled = true;
             if (btnLcMode) btnLcMode.disabled = true;
+            if (btnLcSweep) btnLcSweep.disabled = true;
             const payload = buildCompTestPayload(0);
             compLog(`[TX] CMD_COMP_TEST: mode=0 (Auto-Test), oversample=${getCompOversample()}x`, 'tx', payload);
             microTester.sendCommand(CMD_COMP_TEST, payload); // Mode = 0 (auto test)
@@ -288,6 +309,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     btnTest.disabled = false;
                     if (btnSmallCap) btnSmallCap.disabled = false;
                     if (btnLcMode) btnLcMode.disabled = false;
+                    if (btnLcSweep) btnLcSweep.disabled = false;
                 }
             }, 60000);
         });
@@ -304,7 +326,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
             testing = true;
             lastEsrTable = null;
-            lastLcWave = null;
             compRx = null;
             updateCompIndicator(true);
             statusEl.innerText = 'Testing Small Cap...';
@@ -313,6 +334,7 @@ document.addEventListener('DOMContentLoaded', () => {
             btnTest.disabled = true;
             btnSmallCap.disabled = true;
             if (btnLcMode) btnLcMode.disabled = true;
+            if (btnLcSweep) btnLcSweep.disabled = true;
             const payload = buildCompTestPayload(1);
             compLog(`[TX] CMD_COMP_TEST: mode=1 (Small Cap / pF Mode), oversample=${getCompOversample()}x`, 'tx', payload);
             microTester.sendCommand(CMD_COMP_TEST, payload); // Mode = 1 (small cap)
@@ -327,21 +349,22 @@ document.addEventListener('DOMContentLoaded', () => {
                     btnTest.disabled = false;
                     if (btnSmallCap) btnSmallCap.disabled = false;
                     if (btnLcMode) btnLcMode.disabled = false;
+                    if (btnLcSweep) btnLcSweep.disabled = false;
                 }
             }, 60000);
         });
     }
 
-    // --- LC Mode known-element selector (Auto / Known C / Known L) ---
+    // --- LC Mode known-element selector (Known C / Known L) ---
     if (lcKnownSel) {
         const savedSel = localStorage.getItem('microtester_lc_known_sel');
-        if (savedSel === 'c' || savedSel === 'l' || savedSel === 'auto') lcKnownSel.value = savedSel;
+        if (savedSel === 'c' || savedSel === 'l') lcKnownSel.value = savedSel;
         const savedVal = localStorage.getItem('microtester_lc_known_val');
         if (savedVal && lcKnownVal) lcKnownVal.value = savedVal;
         const syncLcKnown = () => {
             const sel = lcKnownSel.value;
             localStorage.setItem('microtester_lc_known_sel', sel);
-            const show = (sel !== 'auto');
+            const show = (sel === 'c' || sel === 'l');
             if (lcKnownVal) {
                 lcKnownVal.style.display = show ? '' : 'none';
                 lcKnownVal.placeholder = (sel === 'c') ? '470 (pF)' : '100 (uH)';
@@ -371,13 +394,221 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function getLcKnown() {
-        const sel = (lcKnownSel) ? lcKnownSel.value : 'auto';
+        const sel = (lcKnownSel) ? lcKnownSel.value : 'c';
         let v = (lcKnownVal) ? parseFloat(lcKnownVal.value) : NaN;
         if (isNaN(v) || v <= 0) v = 0;
         return { mode: sel, value: v };
     }
 
-    // Start test (LC Resonant Mode)
+    // Byte-stream reassembler for component-tester packets (PKT_COMP_RESULT
+    // / PKT_COMP_ESR_TABLE), same idea as the oscilloscope's: accumulate
+    // chunks and parse [type][len16] packets wherever they sit in the
+    // stream (a small packet can share one 64-byte USB frame with the
+    // previous packet, so packets are NOT dispatch-aligned).
+    let compRx = null;
+
+    microTester.addDataListener((data) => {
+        if (!data || !data.length) return;
+        let buf = data;
+        if (compRx) {
+            const merged = new Uint8Array(compRx.length + data.length);
+            merged.set(compRx);
+            merged.set(data, compRx.length);
+            buf = merged;
+            compRx = null;
+        }
+        let off = 0;
+        while (buf.length - off >= 3) {
+            const t = buf[off];
+            if (t !== PKT_COMP_RESULT && t !== PKT_COMP_ESR_TABLE) break; // not ours
+            const pktLen = buf[off + 1] | (buf[off + 2] << 8);
+            if (pktLen > 4096) break;                       // corrupt header: drop the rest
+            const end = off + 3 + pktLen;
+            if (buf.length < end) { compRx = buf.slice(off); break; }  // wait for the rest
+            const payload = buf.slice(off + 3, end);
+            if (t === PKT_COMP_RESULT) compHandleResult(payload);
+            else compHandleEsr(payload);
+            off = end;
+        }
+    });
+
+    // --- LC measurement via FR sweep (direct TP2->TP1) -------------------
+    // The tank wires between TP2 (drive) and TP1 (sense, 680 ohm return
+    // to GND). We sweep CMD_FR_STEP direct points and find the resonance
+    // as the magnitude DIP, then solve L/C from f0 + the known element.
+    let lcFrRunning = false;
+    let lcFrPending = null;   // {freq, resolve, timer}
+    let lcFrBuf = new Uint8Array(0);
+    microTester.addDataListener((data) => {
+        if (!lcFrPending || !data || !data.length) return;
+        const merged = new Uint8Array(lcFrBuf.length + data.length);
+        merged.set(lcFrBuf);
+        merged.set(data, lcFrBuf.length);
+        lcFrBuf = merged;
+        while (lcFrBuf.length >= 18) {
+            if (lcFrBuf[0] !== PKT_FR_DATA || lcFrBuf[1] !== 15 || lcFrBuf[2] !== 0) { lcFrBuf = lcFrBuf.slice(1); continue; }
+            const freq = (lcFrBuf[3] | (lcFrBuf[4] << 8) | (lcFrBuf[5] << 16) | (lcFrBuf[6] << 24)) >>> 0;
+            const value = (lcFrBuf[8] | (lcFrBuf[9] << 8) | (lcFrBuf[10] << 16) | (lcFrBuf[11] << 24)) >>> 0;
+            lcFrBuf = lcFrBuf.slice(18);
+            if (lcFrPending && lcFrPending.freq === freq) {
+                const p = lcFrPending;
+                lcFrPending = null;
+                clearTimeout(p.timer);
+                p.resolve({ freq: freq, value: value });
+            }
+        }
+    });
+
+    function requestLcFrPoint(freq) {
+        return new Promise((resolve) => {
+            const payload = new Uint8Array(5);
+            payload[0] = freq & 0xFF; payload[1] = (freq >> 8) & 0xFF;
+            payload[2] = (freq >> 16) & 0xFF; payload[3] = (freq >> 24) & 0xFF;
+            payload[4] = 0;   // FR_MODE_DIRECT
+            const timer = setTimeout(() => {
+                if (lcFrPending && lcFrPending.freq === freq) { lcFrPending = null; resolve(null); }
+            }, 4000);
+            lcFrPending = { freq: freq, resolve: resolve, timer: timer };
+            microTester.sendCommand(CMD_FR_STEP, payload);
+        });
+    }
+
+    function endLcFrTest() {
+        lcFrRunning = false;
+        testing = false;
+        if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
+        updateCompIndicator(false);
+        btnTest.disabled = false;
+        if (btnSmallCap) btnSmallCap.disabled = false;
+        if (btnLcMode) btnLcMode.disabled = false;
+        if (btnLcSweep) btnLcSweep.disabled = false;
+    }
+
+    // Find the resonance dip in sweep points [{f, mag}]: interior minimum
+    // at least 25% below the median baseline, parabolic refinement on
+    // (log f, mag), and loaded Q from the half-depth width.
+    function lcFindDip(pts, baselineOverride) {
+        const res = { f0: 0, dipMag: 0, qLoaded: 0, bw: 0, baseline: 0 };
+        if (!pts || pts.length < 5) return res;
+        const mags = pts.map(p => p.mag).sort((a, b) => a - b);
+        // Zoom windows (±0.6 BW) contain no off-resonance points, so their
+        // own median is not the baseline -- the caller passes stage-1's.
+        const baseline = baselineOverride > 0 ? baselineOverride : mags[Math.floor(mags.length / 2)];
+        res.baseline = baseline;
+        let idx = -1;
+        for (let i = 1; i < pts.length - 1; i++) {
+            if (idx < 0 || pts[i].mag < pts[idx].mag) idx = i;
+        }
+        if (idx <= 0 || baseline <= 0 || pts[idx].mag >= 0.75 * baseline) return res;
+        res.dipMag = pts[idx].mag;
+        res.f0 = pts[idx].f;
+        // Half-depth crossings first (log-f interp): the resonance centre
+        // is their geometric midpoint -- far more robust than a parabola
+        // through three noisy points on the flat dip bottom (the zoom
+        // window is only BW*1.2 wide, so its bottom is wide and flat).
+        const vHalf = (baseline + res.dipMag) / 2;
+        const crossLogF = (i0, i1) => {
+            const y0 = pts[i0].mag, y1 = pts[i1].mag;
+            if (y1 === y0) return Math.log(pts[i1].f);
+            const t = (vHalf - y0) / (y1 - y0);
+            return Math.log(pts[i0].f) + t * (Math.log(pts[i1].f) - Math.log(pts[i0].f));
+        };
+        let fLo = 0, fHi = 0;
+        for (let i = idx; i > 0; i--) {
+            if (pts[i - 1].mag >= vHalf) { fLo = Math.exp(crossLogF(i, i - 1)); break; }
+        }
+        for (let i = idx; i < pts.length - 1; i++) {
+            if (pts[i + 1].mag >= vHalf) { fHi = Math.exp(crossLogF(i, i + 1)); break; }
+        }
+        // Centre = depth-weighted centroid (log f) over the contiguous
+        // below-half-depth region around the minimum: averages the whole
+        // flat bottom instead of trusting two crossing points on a sloped
+        // baseline (and still works when a crossing falls outside a
+        // narrow zoom window on one side).
+        {
+            let iL = idx, iR = idx;
+            while (iL > 0 && pts[iL - 1].mag < vHalf) iL--;
+            while (iR < pts.length - 1 && pts[iR + 1].mag < vHalf) iR++;
+            let wSum = 0, xSum = 0;
+            for (let i = iL; i <= iR; i++) {
+                const w = vHalf - pts[i].mag;
+                if (w <= 0) continue;
+                wSum += w;
+                xSum += w * Math.log(pts[i].f);
+            }
+            if (wSum > 0) res.f0 = Math.round(Math.exp(xSum / wSum));
+            if (fLo > 0 && fHi > fLo) {
+                res.bw = fHi - fLo;
+            } else if (fLo > 0 && res.f0 > fLo) {
+                res.bw = 2 * (res.f0 - fLo);
+            } else if (fHi > 0 && fHi > res.f0) {
+                res.bw = 2 * (fHi - res.f0);
+            }
+            if (res.bw > 0) res.qLoaded = res.f0 / res.bw;
+            return res;
+        }
+    }
+
+    async function runLcFrSweep() {
+        const limit = MT_FR_DIRECT_LIMIT_HZ;   // sweep hi (matches firmware fr_direct_limit)
+        await microTester.sendCommand(CMD_FR_START, new Uint8Array([
+            0, 7,
+            limit & 0xFF, (limit >> 8) & 0xFF, (limit >> 16) & 0xFF, (limit >> 24) & 0xFF,
+            16
+        ]));
+        const nPts = getLcFrPoints();
+        const sweepRange = async (lo, hi) => {
+            const out = [];
+            const step = Math.pow(hi / lo, 1 / Math.max(1, nPts - 1));
+            for (let f = lo; f <= hi && testing; f *= step) {
+                const r = await requestLcFrPoint(Math.round(f));
+                if (r) out.push({ f: r.freq, mag: r.value });
+            }
+            return out;
+        };
+        const pts = await sweepRange(200, limit);
+        let dip = lcFindDip(pts);
+        let zoomPts = null;
+        const makeResult = (d, zp) => ({
+            type: 32, pinA: 1, pinB: 0, pinC: 2,
+            value1: d.f0, value2: 0, value3: 0, flags: 0, vloss: 0,
+            _lcsweep: { points: pts, f0: d.f0, peak: d.dipMag },
+            _lcsweepZoom: zp ? { points: zp, f0: d.f0, peak: d.dipMag } : null,
+            _lcq: d.qLoaded > 0 ? { qLoaded: d.qLoaded, bw: d.bw } : null
+        });
+        // Show the first (coarse) result right away, then refine with zoom.
+        if (testing && dip.f0 > 0) {
+            compLog(`[LC-FR] stage1 ${pts.length} points, dip f0=${dip.f0} Hz (min ${dip.dipMag} counts, BW ${Math.round(dip.bw)} Hz, Qload ${dip.qLoaded ? dip.qLoaded.toFixed(1) : '-'})`, 'calc');
+            lastCompResult = makeResult(dip, null);
+            displayResult(lastCompResult);
+        }
+        // Second pass: same point count over BW*1.2 around the dip for a
+        // much denser sampling of the resonance region.
+        if (testing && dip.f0 > 0 && dip.bw > 0) {
+            const zlo = Math.max(20, dip.f0 - 0.6 * dip.bw);
+            const zhi = Math.min(limit, dip.f0 + 0.6 * dip.bw);
+            if (zhi > zlo) {
+                const zp = await sweepRange(zlo, zhi);
+                if (testing) {
+                    const zd = lcFindDip(zp, dip.baseline);
+                    if (zd.f0 > 0) {
+                        compLog(`[LC-FR] zoom ${zp.length} pts ${Math.round(zlo)}..${Math.round(zhi)} Hz -> f0=${zd.f0} Hz (BW ${Math.round(zd.bw)} Hz)`, 'calc');
+                        dip = zd;
+                        zoomPts = zp;
+                    }
+                }
+            }
+        }
+        microTester.sendCommand(CMD_FR_STOP);
+        lcFrRunning = false;
+        if (!testing) return;   // cancelled via compStop
+        compLog(`[LC-FR] final f0=${dip.f0} Hz (min ${dip.dipMag} counts, BW ${Math.round(dip.bw)} Hz, Qload ${dip.qLoaded ? dip.qLoaded.toFixed(1) : '-'})`, 'calc');
+        lastCompResult = makeResult(dip, zoomPts);
+        endLcFrTest();
+        displayResult(lastCompResult);
+    }
+
+    // Start test (LC via FR sweep)
     if (btnLcMode) {
         btnLcMode.addEventListener('click', async () => {
             if (!microTester.device) {
@@ -391,42 +622,44 @@ document.addEventListener('DOMContentLoaded', () => {
             if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
             testing = true;
             lastEsrTable = null;
-            lastLcWave = null;
             compRx = null;
             updateCompIndicator(true);
-            statusEl.innerText = 'Testing LC tank...';
+            statusEl.innerText = 'Testing LC tank (FR sweep)...';
             statusEl.className = 'comp-status testing';
             resultArea.style.display = 'none';
             btnTest.disabled = true;
             if (btnSmallCap) btnSmallCap.disabled = true;
             btnLcMode.disabled = true;
+            if (btnLcSweep) btnLcSweep.disabled = true;
             const known = getLcKnown();
-            const payload = buildCompTestPayload(2);
-            compLog(`[TX] CMD_COMP_TEST: mode=2 (LC Resonant, ${known.mode === 'auto' ? 'auto' : ('known ' + (known.mode === 'c' ? 'C=' + known.value + 'pF' : 'L=' + known.value + 'uH'))}), oversample=${getCompOversample()}x`, 'tx', payload);
-            microTester.sendCommand(CMD_COMP_TEST, payload); // Mode = 2 (LC resonant)
+            compLog(`[TX] CMD_FR_START direct TP2->TP1 (LC via FR, known ${known.mode === 'c' ? 'C=' + known.value + 'pF' : 'L=' + known.value + 'uH'})`, 'tx');
+            lcFrRunning = true;
+            runLcFrSweep();
+            const lcTimeoutMs = Math.max(60000, getLcFrPoints() * 400);   // coarse + zoom sweeps
             compTestTimeoutTimer = setTimeout(() => {
                 if (testing) {
-                    testing = false;
-                    compTestTimeoutTimer = null;
-                    updateCompIndicator(false);
-                    compLog('[TIMEOUT] LC test timed out after 60s', 'err');
+                    compLog(`[TIMEOUT] LC FR sweep timed out after ${Math.round(lcTimeoutMs / 1000)}s`, 'err');
                     statusEl.innerText = 'Timeout — no response';
                     statusEl.className = 'comp-status error';
-                    btnTest.disabled = false;
-                    if (btnSmallCap) btnSmallCap.disabled = false;
-                    btnLcMode.disabled = false;
+                    microTester.sendCommand(CMD_FR_STOP);
+                    if (lcFrPending) { clearTimeout(lcFrPending.timer); const p = lcFrPending; lcFrPending = null; p.resolve(null); }
+                    endLcFrTest();
                 }
-            }, 60000);
+            }, lcTimeoutMs);
         });
     }
 
     // Cancel test
     function compStop(statusText) {
+        if (lcFrRunning) {
+            lcFrRunning = false;
+            microTester.sendCommand(CMD_FR_STOP);
+            if (lcFrPending) { clearTimeout(lcFrPending.timer); const p = lcFrPending; lcFrPending = null; p.resolve(null); }
+        }
         if (compTestTimeoutTimer) { clearTimeout(compTestTimeoutTimer); compTestTimeoutTimer = null; }
         microTester.sendCommand(CMD_COMP_STOP);
         testing = false;
         lastEsrTable = null;
-        lastLcWave = null;
         compRx = null;
         updateCompIndicator(false);
         statusEl.innerText = statusText || 'Cancelled';
@@ -434,6 +667,7 @@ document.addEventListener('DOMContentLoaded', () => {
         btnTest.disabled = false;
         if (btnSmallCap) btnSmallCap.disabled = false;
         if (btnLcMode) btnLcMode.disabled = false;
+        if (btnLcSweep) btnLcSweep.disabled = false;
     }
 
     if (btnStop) {
@@ -484,73 +718,6 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!lastEsrTable || !lastEsrTable.length) return null;
         if (Date.now() - lastEsrTableTime > 8000) { lastEsrTable = null; return null; }
         return lastEsrTable;
-    }
-
-    // LC ring waveform cache (PKT_COMP_LC_WAVE arrives before PKT_COMP_RESULT).
-    // Ungated by `testing` on purpose, like the ESR table above.
-    // Payload: [fsWaveKHz u32][f0rawHz u32][sig_x1000 u32][flags u16][rdc_x100 u32][n u16][n x sample u16]
-    let lastLcWave = null;
-    let lastLcWaveTime = 0;
-
-    function compHandleWave(payload) {
-        if (payload.length < 20) return;
-        const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-        const n = dv.getUint16(18, true);
-        const need = 20 + n * 2;
-        if (payload.length < need) return;
-        const samples = new Uint16Array(n);
-        for (let i = 0; i < n; i++) samples[i] = dv.getUint16(20 + i * 2, true);
-        lastLcWave = {
-            fsKHz: dv.getUint32(0, true),
-            f0raw: dv.getUint32(4, true),
-            sig_x1000: dv.getUint32(8, true),
-            flags: dv.getUint16(12, true),
-            rdc_x100: dv.getUint32(14, true),
-            n: n,
-            samples: samples
-        };
-        lastLcWaveTime = Date.now();
-        compLog(`[RX] PKT_COMP_LC_WAVE (fs=${lastLcWave.fsKHz}kS/s, f0raw=${lastLcWave.f0raw}Hz, sig=${lastLcWave.sig_x1000 / 1000} 1/s, rdc=${lastLcWave.rdc_x100 / 100}Ω, n=${n})`, 'rx');
-    }
-
-    // Byte-stream reassembler for ALL component-tester packets (same idea as
-    // the oscilloscope's). The firmware streams the ~2 KB LC wave packet in
-    // several USB writes and a small packet can share one 64-byte USB frame
-    // with the previous full-size packet, so packets are NOT dispatch
-    // aligned. Accumulate chunks and parse [type][len16] packets one after
-    // another; dispatch every complete packet to its handler.
-    let compRx = null;
-
-    microTester.addDataListener((data) => {
-        if (!data || !data.length) return;
-        let buf = data;
-        if (compRx) {
-            const merged = new Uint8Array(compRx.length + data.length);
-            merged.set(compRx);
-            merged.set(data, compRx.length);
-            buf = merged;
-            compRx = null;
-        }
-        let off = 0;
-        while (buf.length - off >= 3) {
-            const t = buf[off];
-            if (t !== PKT_COMP_RESULT && t !== PKT_COMP_ESR_TABLE && t !== PKT_COMP_LC_WAVE) break; // not ours
-            const pktLen = buf[off + 1] | (buf[off + 2] << 8);
-            if (pktLen > 4096) break;                       // corrupt header: drop the rest
-            const end = off + 3 + pktLen;
-            if (buf.length < end) { compRx = buf.slice(off); break; }  // wait for the rest
-            const payload = buf.slice(off + 3, end);
-            if (t === PKT_COMP_RESULT) compHandleResult(payload);
-            else if (t === PKT_COMP_ESR_TABLE) compHandleEsr(payload);
-            else compHandleWave(payload);
-            off = end;
-        }
-    });
-
-    function getFreshLcWave() {
-        if (!lastLcWave) return null;
-        if (Date.now() - lastLcWaveTime > 8000) { lastLcWave = null; return null; }
-        return lastLcWave;
     }
 
     function fmtEsrFreq(f) {
@@ -624,6 +791,7 @@ document.addEventListener('DOMContentLoaded', () => {
         btnTest.disabled = false;
         if (btnSmallCap) btnSmallCap.disabled = false;
         if (btnLcMode) btnLcMode.disabled = false;
+        if (btnLcSweep) btnLcSweep.disabled = false;
 
         lastCompResult = result;
         displayResult(result);
@@ -652,17 +820,24 @@ document.addEventListener('DOMContentLoaded', () => {
         return ohms.toFixed(1) + ' Ω';
     }
 
+    // Up to 4 digits after the decimal point, trailing zeros trimmed.
+    function fmt4(v) {
+        let s = v.toFixed(4);
+        if (s.indexOf('.') >= 0) s = s.replace(/0+$/, '').replace(/\.$/, '');
+        return s;
+    }
+
     function formatCapacitance(pF) {
-        if (pF >= 1000000) return (pF / 1000000).toFixed(2) + ' µF';
-        if (pF >= 1000) return (pF / 1000).toFixed(2) + ' nF';
-        return pF + ' pF';
+        if (pF >= 1000000) return fmt4(pF / 1000000) + ' µF';
+        if (pF >= 1000) return fmt4(pF / 1000) + ' nF';
+        return fmt4(pF) + ' pF';
     }
 
     function formatInductance(uH) {
-        if (uH >= 1000000) return (uH / 1000000).toFixed(2) + ' H';
-        if (uH >= 1000) return (uH / 1000).toFixed(2) + ' mH';
-        if (uH >= 1) return uH.toFixed(2) + ' µH';
-        return (uH * 1000).toFixed(0) + ' nH';
+        if (uH >= 1000000) return fmt4(uH / 1000000) + ' H';
+        if (uH >= 1000) return fmt4(uH / 1000) + ' mH';
+        if (uH >= 1) return fmt4(uH) + ' µH';
+        return fmt4(uH * 1000) + ' nH';
     }
 
     // --- LC resonant mode helpers -----------------------------------------
@@ -719,40 +894,30 @@ document.addEventListener('DOMContentLoaded', () => {
         return { f0: f1Hz, note: 'HF: alias unresolved — folded estimate shown' };
     }
 
-    // Ring capture as a min/max-bucket band (the ring oscillates around the
-    // floating common mode ~VCC/2; the ADC sees the full damped sine).
-    function buildRingWaveSvg(samples, fsKHz, f0Hz) {
-        const n = samples.length;
-        if (n < 16) return '';
-        const W = 320, H = 96, PAD = 3;
-        const buckets = Math.min(220, n);
-        let min = 65535, max = 0;
-        for (let i = 0; i < n; i++) {
-            if (samples[i] < min) min = samples[i];
-            if (samples[i] > max) max = samples[i];
+    // LC sweep curve: fundamental amplitude vs drive frequency (linear x),
+    // from the FR sweep points. Peak marker at f0.
+    function buildLcSweepSvg(sweep, f0Hz) {
+        const pts = sweep.points;
+        if (!pts || pts.length < 2) return '';
+        const W = 320, H = 96, PAD = 6;
+        const fMin = pts[0].f;
+        const fMax = Math.max(pts[pts.length - 1].f, fMin * 1.01);
+        let magMax = 1;
+        for (const p of pts) if (p.mag > magMax) magMax = p.mag;
+        const X = (f) => PAD + (f - fMin) / (fMax - fMin) * (W - 2 * PAD);
+        const Y = (m) => H - PAD - (m / magMax) * (H - 2 * PAD - 10);
+        let d = '';
+        pts.forEach((p, i) => { d += (i === 0 ? 'M' : 'L') + X(p.f).toFixed(1) + ',' + Y(p.mag).toFixed(1) + ' '; });
+        let peakLine = '';
+        if (f0Hz > 0 && f0Hz >= pts[0].f && f0Hz <= pts[pts.length - 1].f) {
+            const x = X(f0Hz);
+            peakLine = `<line x1="${x.toFixed(1)}" y1="${PAD}" x2="${x.toFixed(1)}" y2="${(H - PAD).toFixed(1)}" stroke="#f59e0b" stroke-width="1" stroke-dasharray="3,2"/>`;
         }
-        if (max <= min) return '';
-        const range = max - min;
-        const tops = [], bots = [];
-        for (let b = 0; b < buckets; b++) {
-            const i0 = Math.floor(b * n / buckets);
-            const i1 = Math.max(i0 + 1, Math.floor((b + 1) * n / buckets));
-            let bmin = 65535, bmax = 0;
-            for (let i = i0; i < i1; i++) {
-                if (samples[i] < bmin) bmin = samples[i];
-                if (samples[i] > bmax) bmax = samples[i];
-            }
-            const x = (b / (buckets - 1)) * (W - 2 * PAD) + PAD;
-            tops.push(x.toFixed(1) + ',' + (PAD + (max - bmax) / range * (H - 2 * PAD)).toFixed(1));
-            bots.push(x.toFixed(1) + ',' + (PAD + (max - bmin) / range * (H - 2 * PAD)).toFixed(1));
-        }
-        const windowUs = n / fsKHz;
-        const wStr = (windowUs >= 1000) ? (windowUs / 1000).toFixed(1) + ' ms' : windowUs.toFixed(0) + ' µs';
-        const fStr = f0Hz ? ' · f₀ ≈ ' + lcFmtFreq(f0Hz) : '';
         return `<div style="margin-top: 6px;">
             <svg viewBox="0 0 ${W} ${H}" style="width: 100%; max-width: 460px; height: auto; background: rgba(15,23,42,0.6); border: 1px solid #334155; border-radius: 6px;">
-                <polygon points="${tops.join(' ')} ${bots.slice().reverse().join(' ')}" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="0.8"/>
-                <text x="${W - 4}" y="${H - 5}" fill="#64748b" font-size="9" text-anchor="end">${n} samples @ ${fsKHz} kS/s · window ${wStr}${fStr}</text>
+                <path d="${d}" fill="none" stroke="#38bdf8" stroke-width="1.5"/>
+                ${peakLine}
+                <text x="${W - 4}" y="${H - 5}" fill="#64748b" font-size="9" text-anchor="end">sweep ${pts[0].f} Hz…${pts[pts.length - 1].f} Hz · peak ${sweep.peak} counts</text>
             </svg></div>`;
     }
 
@@ -1059,16 +1224,21 @@ document.addEventListener('DOMContentLoaded', () => {
                 icon = `<svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="#38bdf8" stroke-width="2"><path d="M3 7c1.5 0 1.5 3 3 3s1.5-3 3-3 1.5 3 3 3 1.5-3 3-3 1.5 3 3 3 1.5-3 3-3" transform="translate(0,3)"/><line x1="9" y1="16" x2="9" y2="20"/><line x1="15" y1="16" x2="15" y2="20"/><line x1="7" y1="18" x2="17" y2="18"/></svg>`;
                 typeName = 'LC Resonant Tank';
 
-                let wave = getFreshLcWave();
-                if (wave) r._lcv = wave;           // remember for later re-renders
-                else wave = r._lcv || null;
+                const wave = null;   // LC now comes from the FR sweep, no wave packet
                 const known = getLcKnown();
                 const fsWave = (wave && wave.fsKHz) ? wave.fsKHz : 2800;
 
                 // f0: slow captures are sub-Nyquist by construction; fast
                 // captures may fold when the ring outruns fs/2 (LC_FLAG_ALIAS).
                 let f0 = 0, f0note = '';
-                if (fsWave !== 2800) {
+                if (fsWave !== 2800 && (r.flags & 0x02)) {
+                    // Slow-path alias: firmware confirmed at fs-fs/8 and
+                    // fs-fs/4 (integer math must match on both sides).
+                    const res = lcResolveF0([r.value1, r.value2, r.value3],
+                        [fsWave, fsWave - Math.floor(fsWave / 8), fsWave - Math.floor(fsWave / 4)]);
+                    f0 = res.f0;
+                    f0note = res.note;
+                } else if (fsWave !== 2800) {
                     f0 = r.value1;
                 } else {
                     const res = lcResolveF0([r.value1, r.value2, r.value3], [2800, 2400, 2000]);
@@ -1088,12 +1258,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 } else if (f0 > 0 && known.mode === 'l' && known.value > 0) {
                     lH = known.value * 1e-6;
                     cF = 1 / (omega * omega * lH);
-                } else if (f0 > 0 && sig > 0 && rdc > 0 && rdc < 5000) {
-                    // Auto: the released tank decays with sigma = Rdc/(2L),
-                    // which yields L without knowing C in advance.
-                    lH = rdc / (2 * sig);
-                    cF = 1 / (omega * omega * lH);
-                    solveNote = 'auto: L from Rdc + ring damping';
                 }
 
                 const parts = [];
@@ -1109,7 +1273,24 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                     parts.push(`C = ${cStr}${known.mode === 'l' ? ' (from L)' : ''}`);
                 }
-                if (sig > 0 && f0 > 0) {
+                if (r._lcq && r._lcq.qLoaded > 0 && f0 > 0) {
+                    // Dip width gives the LOADED Q (tank + 680 ohm return +
+                    // ~25 ohm source in the loop). Unload it when Z0 is
+                    // known: 1/Q_tank = 1/Q_loaded - 705/Z0.
+                    const ql = r._lcq.qLoaded;
+                    const qlStr = (ql >= 100) ? '≥100' : (ql < 0.1 ? '<0.1' : ql.toFixed(1));
+                    let qShown = qlStr, qNote = ' loaded';
+                    if (lH !== null && cF !== null && lH > 0 && cF > 0) {
+                        const z0 = Math.sqrt(lH / cF);
+                        const denom = 1 / ql - 705 / z0;
+                        if (denom > 0) {
+                            const qt = 1 / denom;
+                            qShown = (qt >= 100) ? '≥100' : (qt < 0.1 ? '<0.1' : qt.toFixed(1));
+                            qNote = '';
+                        }
+                    }
+                    parts.push(`Q ≈ ${qShown}${qNote} (BW ${lcFmtFreq(r._lcq.bw)})`);
+                } else if (sig > 0 && f0 > 0) {
                     const q = Math.PI * f0 / sig;
                     parts.push(`Q ≈ ${(q >= 100) ? '≥100' : (q < 0.1 ? '<0.1' : q.toFixed(1))}`);
                 }
@@ -1118,7 +1299,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     parts.push(`Z₀ ≈ ${formatResistance(Math.sqrt(lH / cF) * 100)}`);
                 }
                 if (f0 > 0 && lH === null) {
-                    parts.push(`<span style="color:#fbbf24;">enter a Known C or L to solve the element${(sig > 0 && rdc > 0) ? ' (auto solve needs R_dc &lt; 5 kΩ)' : ''}</span>`);
+                    parts.push(`<span style="color:#fbbf24;">enter a Known C or L to solve the element</span>`);
                 }
                 const badges = [];
                 if (r.flags & 0x01) badges.push('damping measured');
@@ -1130,7 +1311,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (solveNote) parts.push(`<span style="color:#94a3b8;">${solveNote}</span>`);
                 if (fsWave !== 2800) parts.push(`<span style="color:#94a3b8;">slow ring @ ${fsWave} kS/s</span>`);
                 secondary = parts.join('  |  ');
-                if (wave && f0 > 0) secondary += buildRingWaveSvg(wave.samples, wave.fsKHz, f0);
+                const sweep = r._lcsweep || null;
+                if (sweep) {
+                    r._lcsweep = sweep;
+                    secondary += buildLcSweepSvg(sweep, f0);
+                }
+                if (r._lcsweepZoom) {
+                    secondary += buildLcSweepSvg(r._lcsweepZoom, f0);
+                }
 
                 probeMap = `${probeLabels[r.pinA]} ⟷ ${probeLabels[r.pinB]} (L‖C)`;
                 statusEl.innerText = 'LC tank measured';

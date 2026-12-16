@@ -1,4 +1,5 @@
 #include "sigma_delta_dac.h"
+#include "protocol.h"
 #include <Arduino.h>
 #include <math.h>
 #include "sine_lut.h"
@@ -169,10 +170,10 @@ static void sigma_delta_dac_generate_sine_table(uint8_t pin, uint32_t freqHz, ui
     // 1. Pick SPI prescaler: highest bitrate with (bitrate / freq) <= buffer bits
     uint32_t exp = 7;
     for (uint32_t e = 0; e <= 7; e++) {
-        uint32_t br = 84000000UL >> (e + 1);
+        uint32_t br = MT_PCLK2_HZ >> (e + 1);
         if (br / freqHz <= maxBits) { exp = e; break; }
     }
-    const uint32_t bitrate = 84000000UL >> (exp + 1);
+    const uint32_t bitrate = MT_PCLK2_HZ >> (exp + 1);
     if (freqHz > bitrate / 2) freqHz = bitrate / 2;   // Nyquist guard
 
     // 32-bit phase step: 1 cycle = 2^32 units, top 8 bits index SIN256.

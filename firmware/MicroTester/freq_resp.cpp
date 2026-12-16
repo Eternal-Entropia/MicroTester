@@ -1,7 +1,11 @@
 #include "freq_resp.h"
+#include "protocol.h"
 #include "adc_sampler.h"
 #include "pwm_gen.h"
 #include "sigma_delta_dac.h"
+#if defined(ARDUINO_ARCH_STM32)
+#include "HardwareTimer.h"
+#endif
 
 #include <math.h>
 
@@ -34,8 +38,40 @@ void fr_start(uint8_t outPinIdx, uint8_t inPinIdx, uint32_t directLimitHz, uint8
     adc_sampler_stop();
 }
 
+#if defined(ARDUINO_ARCH_STM32)
+// Direct-mode drives through the probes, all via the unified pwm_out
+// driver (pwm_gen.cpp): TP2 direct (PA6), TP1 via RH 470k (PB1) or
+// RL 680 (PB10 SW). Return resistors are set up here; the PWM itself
+// (HW timer or TIM4 software toggle) lives in pwm_out_*.
+static bool fr_direct_tp_start(uint32_t freqHz, bool rhReturn = false) {
+    // TP1 grounded end: return via RL 680 ohm (PB10 LOW) for Direct, or via
+    // RH 470k (PB1 LOW) for Direct470. TP2 switches hi-Z (PA6 = PWM out).
+    if (rhReturn) {
+        pinMode(PB10, INPUT);
+        pinMode(PB1, OUTPUT);
+        digitalWrite(PB1, LOW);
+    } else {
+        pinMode(PB1, INPUT);
+        pinMode(PB10, OUTPUT);
+        digitalWrite(PB10, LOW);
+    }
+    pinMode(PB12, INPUT);
+    pinMode(PB13, INPUT);
+    return pwm_out_start(PA6, freqHz, 50);
+}
+
+static void fr_direct_tp_stop() {
+    pwm_out_stop();
+    pinMode(PB10, INPUT);
+    pinMode(PB1, INPUT);
+}
+#endif
+
 void fr_stop() {
     pwm_gen_stop();
+#if defined(ARDUINO_ARCH_STM32)
+    fr_direct_tp_stop();
+#endif
     fr_active = false;
 }
 
@@ -49,7 +85,7 @@ static bool fr_measure_dc(uint32_t* out) {
     // same offset from the drive edges, so the residual fractional-period
     // error repeats identically and averaging cannot cancel it. Spreading
     // the bursts over one grid period decorrelates that error.
-    const uint32_t gridTicks = 84000000UL / (rateKHz * 1000UL); // one sample period
+    const uint32_t gridTicks = MT_TIM2CLK_HZ / (rateKHz * 1000UL); // one sample period
     const uint32_t stepTicks = gridTicks / overCount;
     for (uint32_t k = 0; k < overCount; k++) {
         const uint32_t phase = (uint32_t)(((uint64_t)k * stepTicks) % gridTicks);
@@ -114,14 +150,18 @@ static uint32_t fr_goertzel_calc(const uint16_t* buf, uint32_t n, float omega, u
     return (uint32_t)(4.0f * sqrtf(power) / (float)n);
 }
 
-static bool fr_measure_direct(uint32_t freqHz, uint32_t* out_mag, int16_t* out_phase_cdeg) {
+// syncKind: 0 = no phase lock (sine mode locks via the sigma-delta sync
+// inside capture_go), 1 = pwm_gen timer (PA8), 2 = TP direct timer.
+// Without the sync the drive-vs-capture phase is random per point and
+// the reported phase is garbage (visible on a shorted-probe cal sweep).
+static bool fr_measure_direct(uint32_t freqHz, uint32_t* out_mag, int16_t* out_phase_cdeg, uint8_t syncKind = 0) {
     uint32_t rateKHz = (freqHz * 16UL) / 1000UL;
     if (rateKHz < 1) rateKHz = 1;
-    if (rateKHz > 2800) rateKHz = 2800;
+    if (rateKHz > 2400) rateKHz = 2400;   // 2800k: conversion time == trigger period -> dropped samples
 
     // Exact TIM2 sampling rate Fs = 84 MHz / (ARR + 1)
-    uint32_t arr = (84000000UL / (rateKHz * 1000UL)) - 1;
-    float exactFs = 84000000.0f / (float)(arr + 1);
+    uint32_t arr = (MT_TIM2CLK_HZ / (rateKHz * 1000UL)) - 1;
+    float exactFs = (float)MT_TIM2CLK_HZ / (float)(arr + 1);
 
     // Coherent window: always a whole number of sine periods. At low frequencies the
     // ~20 ms budget would collapse the window below one full period (breaking Goertzel),
@@ -148,8 +188,20 @@ static bool fr_measure_direct(uint32_t freqHz, uint32_t* out_mag, int16_t* out_p
 
     float omega = 2.0f * FR_PI * (float)freqHz / exactFs;
 
-    // Single coherent, continuous hardware capture over full cycles
-    adc_sampler_capture_burst(fr_in_pin, fr_buf, (uint16_t)n_total, rateKHz, 0);
+    // Single coherent, continuous hardware capture over full cycles.
+    // Phase-locked modes zero the drive timer right before TIM2 go()
+    // (interrupts off so the offset is a few fixed cycles, absorbed by
+    // the per-frequency reference calibration).
+    if (syncKind == 0) {
+        adc_sampler_capture_burst(fr_in_pin, fr_buf, (uint16_t)n_total, rateKHz, 0);
+    } else {
+        adc_sampler_capture_arm(fr_in_pin, fr_buf, (uint16_t)n_total, rateKHz, 0);
+        __disable_irq();
+        pwm_out_sync_zero();   // any drive kind (HW or SW) restarts at phase 0
+        adc_sampler_capture_go();
+        __enable_irq();
+        adc_sampler_capture_wait();
+    }
 
     float p_rad = 0.0f;
     uint32_t mag = fr_goertzel_calc(&fr_buf[settle_samples], n_steady, omega, settle_samples, &p_rad);
@@ -185,7 +237,7 @@ bool fr_measure_point(uint32_t freqHz, uint8_t mode, uint32_t* out_mag, int16_t*
         return fr_measure_dc(out_mag);
     }
     if (freqHz < 1) freqHz = 1;
-    if (freqHz > 42000000UL) freqHz = 42000000UL;
+    if (freqHz > MT_SYSCLK_HZ / 2) freqHz = MT_SYSCLK_HZ / 2;
 
     // Sine mode: sigma-delta DAC on PB5 (pin idx 0) / PA7 (idx 1), Goertzel on ADC
     if (mode == FR_MODE_SINE) {
@@ -198,6 +250,32 @@ bool fr_measure_point(uint32_t freqHz, uint8_t mode, uint32_t* out_mag, int16_t*
         return ok;
     }
 
+    // Direct mode goes through the component-tester probes: TP1 end
+    // grounded via its 680 ohm RL switch, TP2 (PA6) meander drive,
+    // TP1 (PA7, sampler index 6) Goertzel sense across the return RL.
+    // Falls back to the PA8/PB0 header path if the TP2 timer pin
+    // cannot be driven.
+    if (mode == FR_MODE_DIRECT || mode == FR_MODE_DIRECT470) {
+#if defined(ARDUINO_ARCH_STM32)
+        uint8_t savedIn = fr_in_pin;
+        fr_in_pin = 6;   // TP1 = PA7 sense
+        if (freqHz <= fr_direct_limit && fr_direct_tp_start(freqHz, mode == FR_MODE_DIRECT470)) {
+            delay(2);
+            bool ok = fr_measure_direct(freqHz, out_mag, out_phase_cdeg, 2);
+            fr_in_pin = savedIn;
+            return ok;
+        }
+        if (freqHz > fr_direct_limit) {
+            fr_direct_tp_stop();
+            delay(2);
+            bool ok = fr_measure_dc(out_mag);
+            fr_in_pin = savedIn;
+            return ok;
+        }
+        fr_in_pin = savedIn;   // TP2 timer unavailable: PA8/PB0 path below
+#endif
+    }
+
     PwmConfig cfg;
     cfg.pinIndex = fr_out_pin;
     cfg.waveform = 0;
@@ -205,9 +283,9 @@ bool fr_measure_point(uint32_t freqHz, uint8_t mode, uint32_t* out_mag, int16_t*
     cfg.dutyCycle = 50;
     pwm_gen_start(cfg);
 
-    if (mode == FR_MODE_DIRECT && freqHz <= fr_direct_limit) {
+    if ((mode == FR_MODE_DIRECT || mode == FR_MODE_DIRECT8) && freqHz <= fr_direct_limit) {
         delay(2);
-        return fr_measure_direct(freqHz, out_mag, out_phase_cdeg);
+        return fr_measure_direct(freqHz, out_mag, out_phase_cdeg, 1);
     }
 
     delay(3);

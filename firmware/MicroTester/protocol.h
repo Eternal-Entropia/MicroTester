@@ -3,6 +3,17 @@
 
 #include <stdint.h>
 
+// Single source of truth for MCU core/bus clocks. MUST match the board
+// variant clock configuration (generic_clock.c / variant_*.cpp of the
+// STM32F4 core): SYSCLK 84 MHz from HSI PLL (PLLM8/PLLN168/PLLP4),
+// AHB=SYSCLK, APB1=/2 (TIM2CLK = PCLK1*2), APB2=/1, USB PLLQ=7 (48 MHz).
+// Mirror values live in web/js/usb_protocol.js (MT_*_HZ) -- keep in sync.
+#define MT_SYSCLK_HZ    84000000UL   // CORE clock
+#define MT_PCLK1_HZ     42000000UL   // APB1 bus clock
+#define MT_PCLK2_HZ     84000000UL   // APB2 bus clock
+#define MT_TIM2CLK_HZ   84000000UL   // TIM2..11 on APB1: PCLK1 x2
+#define MT_ADC_CLK_HZ   42000000UL   // ADC clock: PCLK2 / 2
+
 // Host to Device Commands
 #define CMD_VOLT_START    0x10  // Payload: [pin(1)] [oversample(1)] [bias(1, opt)] [rateHz_b0..3(4, opt, def 10000)] [chunk_lo(1, opt, def 64)] [chunk_hi(1, opt)]
 #define CMD_VOLT_STOP     0x11
@@ -56,7 +67,6 @@
 #define PKT_SIGMA_DELTA_FREQ   0x36  // Reply to CMD_SIGMA_DELTA_SINE: [actualFreq_b0..3(4)] really programmed
 #define PKT_COMP_RESULT        0x50  // Component test result (CompResult, 20 bytes, see comp_tester.h)
 #define PKT_COMP_ESR_TABLE     0x51  // ESR table: [n(1)] + n x [freqHz(4)] [esr_x100(2)] [td_x10000(2)] [flags(2)]
-#define PKT_COMP_LC_WAVE       0x52  // LC mode ring capture: [fsWaveKHz(4)] [f0rawHz(4)] [sig_x1000(4)] [flags(2)] [rdc_x100(4)] [n(2)] [n x sample(2)]
 #define PKT_FR_DATA            0x60  // FR point reply: [freq_b0..3(4)] [mode(1)] [value_b0..3(4)]
 
 #define PKT_SDR_WF             0x70  // [seq(1)][meta(1)][512 log-mag bins]; bin k = k*fs/1024 Hz; meta bit0 = zone parity

@@ -535,37 +535,6 @@ void loop() {
   // 5. Check if Component Tester is done
   if (comp_tester_is_done()) {
     if (usb_web.connected()) {
-      // LC ring waveform first so the host caches it before the result
-      // (same pattern as the ESR table below). Only present in LC mode.
-      // Streamed in three writes (header + meta + samples) straight out of
-      // the capture buffer to keep a 2 KB staging buffer out of RAM.
-      uint32_t lcFs = 0, lcF0 = 0, lcSig = 0, lcRdc = 0;
-      uint16_t lcFlags = 0, lcN = 0;
-      const uint16_t* lcSamples = NULL;
-      if (comp_tester_get_lc_wave(&lcFs, &lcF0, &lcSig, &lcFlags, &lcRdc, &lcN, &lcSamples)) {
-        uint16_t lcLen = 20 + (uint16_t)lcN * 2;
-        uint8_t lcHdr[3];
-        lcHdr[0] = PKT_COMP_LC_WAVE;
-        lcHdr[1] = lcLen & 0xFF;
-        lcHdr[2] = (lcLen >> 8) & 0xFF;
-        uint8_t lcMeta[20];
-        lcMeta[0] = lcFs & 0xFF; lcMeta[1] = (lcFs >> 8) & 0xFF; lcMeta[2] = (lcFs >> 16) & 0xFF; lcMeta[3] = (lcFs >> 24) & 0xFF;
-        lcMeta[4] = lcF0 & 0xFF; lcMeta[5] = (lcF0 >> 8) & 0xFF; lcMeta[6] = (lcF0 >> 16) & 0xFF; lcMeta[7] = (lcF0 >> 24) & 0xFF;
-        lcMeta[8] = lcSig & 0xFF; lcMeta[9] = (lcSig >> 8) & 0xFF; lcMeta[10] = (lcSig >> 16) & 0xFF; lcMeta[11] = (lcSig >> 24) & 0xFF;
-        lcMeta[12] = lcFlags & 0xFF; lcMeta[13] = (lcFlags >> 8) & 0xFF;
-        lcMeta[14] = lcRdc & 0xFF; lcMeta[15] = (lcRdc >> 8) & 0xFF; lcMeta[16] = (lcRdc >> 16) & 0xFF; lcMeta[17] = (lcRdc >> 24) & 0xFF;
-        lcMeta[18] = lcN & 0xFF; lcMeta[19] = (lcN >> 8) & 0xFF;
-        robust_write(lcHdr, 3);
-        robust_write(lcMeta, 20);
-        if (lcSamples && lcN > 0) {
-          robust_write((const uint8_t*)lcSamples, (uint16_t)(lcN * 2));
-        }
-        usb_web.flush();
-        // The waveform ends exactly on a full-packet boundary: make its tail
-        // leave as its own short packet NOW, or the result below would merge
-        // into the same USB frame and the host would never parse it.
-        drain_usb_tx();
-      }
       // ESR table first so the host caches it before the result is displayed
       uint8_t tablePkt[48];
       uint8_t tableLen = 0;

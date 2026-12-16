@@ -71,8 +71,8 @@
         const osc = window.oscState;
         const rateKHz = (osc && osc.sampleRateKHz) ? osc.sampleRateKHz : 100;
         const rateHz = rateKHz * 1000;
-        const ticks = Math.max(1, Math.floor(84000000 / rateHz));
-        return 84000000 / ticks;
+        const ticks = Math.max(1, Math.floor(MT_TIM2CLK_HZ / rateHz));
+        return MT_TIM2CLK_HZ / ticks;
     }
 
     /** The samples the waveform is drawn from, in volts. */

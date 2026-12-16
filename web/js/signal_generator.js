@@ -187,10 +187,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const MAX_BITS = maxBytes * 8;
         let exp = 7;
         for (let e = 0; e <= 7; e++) {
-            const br = 84000000 / Math.pow(2, e + 1);
+            const br = MT_PCLK2_HZ / Math.pow(2, e + 1);
             if (br <= MAX_BITS * Math.max(1, freqHz)) { exp = e; break; }
         }
-        const bitRate = 84000000 / Math.pow(2, exp + 1);
+        const bitRate = MT_PCLK2_HZ / Math.pow(2, exp + 1);
         const minFreq = bitRate / MAX_BITS;
         const actual = (freqHz < minFreq) ? minFreq : freqHz;
         return { prescalerExp: exp, bitRate, minFreq, actual };

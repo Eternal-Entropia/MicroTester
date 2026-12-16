@@ -1,0 +1,36 @@
+#pragma once
+// Minimal std::function<void()> replacement: shadows libstdc++ <functional>
+// (sketch dir is first -I for every TU, core included) so the build parses
+// no STL header and links no libstdc++ objects.
+// shortcut: plain function pointers only -- all STM32-core callback sites
+// (HardwareTimer, EXTI) pass those. Upgrade to real <functional> if a
+// capturing lambda ever needs attachInterrupt().
+#include <cstddef>
+
+namespace std {
+
+template <typename Sig>
+class function;
+template <>
+class function<void()> {
+    void (*fn_)() = nullptr;
+
+  public:
+    function() = default;
+    function(void (*f)()) : fn_(f) {}
+    function(const function &) = default;
+    function &operator=(const function &) = default;
+    function &operator=(void (*f)()) {
+        fn_ = f;
+        return *this;
+    }
+
+    void operator()() const {
+        if (fn_) fn_();
+    }
+    explicit operator bool() const { return fn_ != nullptr; }
+    bool operator==(std::nullptr_t) const { return fn_ == nullptr; }
+    bool operator!=(std::nullptr_t) const { return fn_ != nullptr; }
+};
+
+} // namespace std

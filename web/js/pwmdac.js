@@ -452,7 +452,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const bits = parseInt(btn.getAttribute('data-res'));
             if (bits && cfgPwmDacFreq) {
                 const targetSteps = Math.pow(2, bits);
-                const freqHz = Math.round(84000000 / targetSteps);
+                const freqHz = Math.round(MT_PCLK2_HZ / targetSteps);
                 cfgPwmDacFreq.value = freqHz;
                 if (cfgPwmDacFreqRange) cfgPwmDacFreqRange.value = Math.log10(freqHz);
                 updateCalculationsAndPreview();

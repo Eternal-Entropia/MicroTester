@@ -6,6 +6,8 @@
 #define FR_MODE_DIRECT 0
 #define FR_MODE_DIODE  1
 #define FR_MODE_SINE   2
+#define FR_MODE_DIRECT470 3   // Direct copy, but TP1 return via RH 470k instead of RL 680
+#define FR_MODE_DIRECT8 4     // Legacy Direct: PA8 meander out -> DUT -> PB0 sense (header pins)
 
 #define FR_DIRECT_LIMIT_HZ 1000000UL
 #define FR_SINE_MAX_HZ     1000000UL
