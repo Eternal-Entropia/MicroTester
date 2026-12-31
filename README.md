@@ -72,6 +72,10 @@ Release v1.7: LC measurement via FR sweep (Direct/Direct470/Direct8, zoom pass),
 
 Release v1.6: added AmMeter. Continuity Test. FFT spectrum on oscil and sdr. fix bugs
 
+Release v1.7: LC measurement via FR sweep, FR phase sync fix
+
+Release v1.7: Added: Overclocking F401, ETS in FR, Calculator
+
 Lib usage in project:
 
 usbdfu: https://github.com/devanlai/webdfu
