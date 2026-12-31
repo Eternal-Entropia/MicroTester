@@ -74,7 +74,7 @@ Release v1.6: added AmMeter. Continuity Test. FFT spectrum on oscil and sdr. fix
 
 Release v1.7: LC measurement via FR sweep, FR phase sync fix
 
-Release v1.7: Added: Overclocking F401, ETS in FR, Calculator
+Release v1.8: Added: Overclocking F401, ETS in FR, Calculator
 
 Lib usage in project:
 
