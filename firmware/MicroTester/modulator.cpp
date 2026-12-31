@@ -1,3 +1,5 @@
+#include "board_config.h"
+#if MT_HAS_MODULATOR
 #include "modulator.h"
 #include "protocol.h"
 #include <Arduino.h>
@@ -300,7 +302,7 @@ static int32_t env_source_sample() {
         env01 = (envQ15 * s_agcQ15) >> 15;
     } else {
         s_mPhase += s_cfg.modInc;
-        env01 = ((int32_t)SIN256[(s_mPhase >> 24) & (MOD_SINE_N - 1)] * (int32_t)MOD_TONE_AMPL_Q15) >> 15;
+        env01 = (sine_lut_at(s_mPhase >> SINE_LUT_SHIFT) * (int32_t)MOD_TONE_AMPL_Q15) >> 15;
     }
     return clamp32(env01, -(int32_t)MOD_SWING_Q15, (int32_t)MOD_SWING_Q15);
 }
@@ -315,7 +317,7 @@ static int32_t modulator_next() {
     case MOD_MODE_AM: {
         s_cPhase += s_cfg.carrierInc;
         const int32_t amp = 32768 + (((int32_t)s_cfg.depthQ15 * env01) >> 15);
-        const int32_t sinv = SIN256[(s_cPhase >> 24) & (MOD_SINE_N - 1)];
+        const int32_t sinv = sine_lut_at(s_cPhase >> SINE_LUT_SHIFT);
         // (1 + m*env)*sin ∈ ±2 FS at 100 % depth — scale the carrier by 3/8 so
         // the peak never exceeds the sigma-delta range (2*0.375 = 0.75).
         out = (int32_t)(((int64_t)((int64_t)amp * (int64_t)sinv >> 15) * MOD_AM_SCALE_Q15) >> 15);
@@ -325,7 +327,7 @@ static int32_t modulator_next() {
     case MOD_MODE_FM: {
         const int32_t dev = (int32_t)(((int64_t)s_cfg.devInc * env01) >> 15);
         s_cPhase += s_cfg.carrierInc + dev;
-        out = ((int32_t)SIN256[(s_cPhase >> 24) & (MOD_SINE_N - 1)] * swing) >> 15;
+        out = (sine_lut_at(s_cPhase >> SINE_LUT_SHIFT) * swing) >> 15;
         break;
     }
 
@@ -346,9 +348,9 @@ static int32_t modulator_next() {
         s_hPos = (s_hPos + 1) & 15;
         const int32_t mh = (int32_t)(acc >> 15);  // m-hat(n), aligned with m(n)
         s_cPhase += s_cfg.carrierInc;
-        const uint8_t idx = (s_cPhase >> 24) & (MOD_SINE_N - 1);
-        const int32_t sinv = SIN256[idx];
-        const int32_t cosv = SIN256[(idx + 64) & (MOD_SINE_N - 1)];
+        const uint16_t idx = (s_cPhase >> SINE_LUT_SHIFT) & (MOD_SINE_N - 1);
+        const int32_t sinv = sine_lut_at(idx);
+        const int32_t cosv = sine_lut_at(idx + SINE_LUT_QUARTER);
         // Verified for a tone m = A*sin(wm*t) -> m-hat = A*cos(wm*t):
         //   m*cos + m-hat*sin = A*sin(wm + wc)  -> UPPER sideband (USB)
         //   m*cos - m-hat*sin = A*sin(wm - wc)  -> LOWER sideband (LSB)
@@ -541,7 +543,7 @@ void modulator_start() {
     } else {
         // ---- Live sigma-delta bitstream path ----
         s_spiExp = (s_cfg.prescalerExp <= 5) ? 5 : 6;
-        s_bitrate = MT_PCLK2_HZ >> (s_spiExp + 1);
+        s_bitrate = oc_busclk_hz() >> (s_spiExp + 1); // PCLK2 == SYSCLK in both configs
         s_ringSize = (s_spiExp <= 5) ? MOD_RING_HQ : MOD_RING_STD;
         s_chunk = s_ringSize / 2;
 
@@ -641,3 +643,19 @@ void modulator_stop_if_adc_source() {
 void modulator_stop_if_classd() {
     if (s_running && s_cfg.mode == MOD_MODE_CLASSD) modulator_stop();
 }
+
+#else // !MT_HAS_MODULATOR (STM32F103 initial port)
+
+#include "modulator.h"
+void modulator_init() {}
+void modulator_apply(const ModConfig* cfg) { (void)cfg; }
+void modulator_start() {}
+void modulator_stop() {}
+bool modulator_is_running() { return false; }
+bool modulator_source_is_adc() { return false; }
+bool modulator_source_is_usb() { return false; }
+void modulator_audio_write(const uint8_t* data, uint16_t len) { (void)data; (void)len; }
+void modulator_stop_if_adc_source() {}
+void modulator_stop_if_classd() {}
+
+#endif // MT_HAS_MODULATOR

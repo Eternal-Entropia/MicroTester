@@ -1,3 +1,5 @@
+#include "board_config.h"
+#if MT_HAS_PWM
 #include "pwm_gen.h"
 #include "protocol.h"
 
@@ -13,6 +15,8 @@ static uint32_t swSetMask = 0, swResetMask = 0;
 static volatile uint32_t swPhase = 0;
 static uint32_t swSteps = 100;
 static uint8_t swDuty = 50;
+
+static volatile uint32_t lastSyncCycle = 0;
 
 static void pwm_sw_isr(void) {
     swPhase++;
@@ -50,19 +54,35 @@ void pwm_gen_init() {
 }
 
 #if defined(ARDUINO_ARCH_STM32)
+// Program the timer by rounded ticks instead of setOverflow(HERTZ_FORMAT),
+// which floors the period: whenever timerClk/freq rounds up, the floor
+// lands one tick off the quantised frequency the host snapped to, and
+// the drive runs one quantum away from the measured bin. Timer clock
+// equals SYSCLK for TIM1/TIM3 in every boot config used here. The
+// prescaler split mirrors the core (period/65536+1) so 16-bit timers
+// still reach low frequencies (period ticks alone would overflow ARR).
+static void pwm_set_overflow_ticks(HardwareTimer* tim, uint32_t freqHz) {
+    uint32_t totalTicks = (oc_busclk_hz() + freqHz / 2) / freqHz;
+    if (totalTicks < 2) totalTicks = 2;
+    uint32_t prescaler = (totalTicks / 0x10000UL) + 1;
+    tim->setPrescaleFactor(prescaler);
+    tim->setOverflow(totalTicks / prescaler, TICK_FORMAT);
+}
+
 // Unified PWM output on any pin: hardware timer PWM when the pin's timer
 // is free (not TIM2, which the ADC sampler owns as trigger), otherwise a
 // TIM4 software toggle (phase-counter ISR, rate capped ~200 kHz).
 // Re-starting on the same pin just reprograms frequency/duty.
-bool pwm_out_start(uint32_t pin, uint32_t freqHz, uint8_t dutyPct) {
+bool pwm_out_start_q(uint32_t pin, uint32_t freqHz, uint16_t dutyPct100) {
     if (freqHz == 0) return false;
-    if (dutyPct > 100) dutyPct = 100;
+    if (dutyPct100 > 10000u) dutyPct100 = 10000u;
+    uint8_t dutyPct = (uint8_t)((dutyPct100 + 50u) / 100u);
     TIM_TypeDef *inst = (TIM_TypeDef *)pinmap_peripheral(digitalPinToPinName(pin), PinMap_PWM);
     bool hwOk = (inst != NULL && inst != TIM2);
     if (hwOk && !outIsSw && MyTim != NULL && outPin == pin) {
-        MyTim->setOverflow(freqHz, HERTZ_FORMAT);
+        pwm_set_overflow_ticks(MyTim, freqHz);
         uint32_t arr = MyTim->getOverflow();
-        MyTim->setCaptureCompare(outChannel, ((arr + 1) * dutyPct) / 100, TICK_COMPARE_FORMAT);
+        MyTim->setCaptureCompare(outChannel, (uint32_t)(((uint64_t)(arr + 1) * dutyPct100) / 10000u), TICK_COMPARE_FORMAT);
         return true;
     }
     if (!hwOk && outIsSw && swTim != NULL && outPin == pin && freqHz <= 500000UL) {
@@ -81,12 +101,15 @@ bool pwm_out_start(uint32_t pin, uint32_t freqHz, uint8_t dutyPct) {
     if (hwOk) {
         outIsSw = false;
         outChannel = STM_PIN_CHANNEL(pinmap_function(digitalPinToPinName(pin), PinMap_PWM));
+#if !MT_MCU_F103
+        // F1 GPIO speed is part of CRL/CRH and already set by pinMode/AF config.
         if (port) port->OSPEEDR |= (3UL << (pinNum * 2));   // Very High Speed for crisp MHz edges
+#endif
         MyTim = new HardwareTimer(inst);
         MyTim->setMode(outChannel, TIMER_OUTPUT_COMPARE_PWM1, pin);
-        MyTim->setOverflow(freqHz, HERTZ_FORMAT);
+        pwm_set_overflow_ticks(MyTim, freqHz);
         uint32_t arr = MyTim->getOverflow();
-        MyTim->setCaptureCompare(outChannel, ((arr + 1) * dutyPct) / 100, TICK_COMPARE_FORMAT);
+        MyTim->setCaptureCompare(outChannel, (uint32_t)(((uint64_t)(arr + 1) * dutyPct100) / 10000u), TICK_COMPARE_FORMAT);
         MyTim->resume();
         return true;
     }
@@ -101,7 +124,9 @@ bool pwm_out_start(uint32_t pin, uint32_t freqHz, uint8_t dutyPct) {
     while (swSteps > 4 && (uint64_t)freqHz * swSteps > 200000ULL) swSteps /= 2;
     swPhase = 0;
     pinMode(pin, OUTPUT);
+#if !MT_MCU_F103
     if (port) port->OSPEEDR |= (3UL << (pinNum * 2));
+#endif
     if (swTim == NULL) {
         swTim = new HardwareTimer(TIM4);
         swTim->attachInterrupt(pwm_sw_isr);
@@ -110,6 +135,11 @@ bool pwm_out_start(uint32_t pin, uint32_t freqHz, uint8_t dutyPct) {
     if (port) port->BSRR = (swDuty > 0) ? swSetMask : swResetMask;
     swTim->resume();
     return true;
+}
+
+bool pwm_out_start(uint32_t pin, uint32_t freqHz, uint8_t dutyPct) {
+    if (dutyPct > 100) dutyPct = 100;
+    return pwm_out_start_q(pin, freqHz, (uint16_t)dutyPct * 100u);
 }
 #endif
 
@@ -123,26 +153,48 @@ void pwm_out_stop(void) {
 
 void pwm_out_sync_zero(void) {
 #if defined(ARDUINO_ARCH_STM32)
+    // NOTE: stamp stays AFTER the writes on purpose. Moving it before
+    // refresh() made syncTicks ~20 cycles too large (call overhead before
+    // the EGR write has no counterpart on the TIM2 CEN side, a direct
+    // register store) and the loopback phase slope flipped to -60 deg/MHz.
+    // The after-write stamps on both sides mostly cancel; the small
+    // residual (~2 ticks) is absorbed by FR_ADC_TRIGGER_TICKS.
     if (MyTim != NULL) {
         MyTim->setCount(0);
         MyTim->refresh();
+        lastSyncCycle = DWT->CYCCNT; // phase 0 of the drive waveform
     } else if (swTim != NULL) {
         swPhase = 0;
         if (swPort) swPort->BSRR = (swDuty > 0) ? swSetMask : swResetMask;
         swTim->setCount(0);
         swTim->refresh();
+        lastSyncCycle = DWT->CYCCNT;
     }
 #endif
 }
 
+uint32_t pwm_gen_last_sync_cycle(void) {
+#if defined(ARDUINO_ARCH_STM32)
+    return lastSyncCycle;
+#else
+    return 0;
+#endif
+}
+
 void pwm_gen_start(PwmConfig cfg) {
+    pwm_gen_start_q(cfg, (uint16_t)cfg.dutyCycle * 100u);
+}
+
+void pwm_gen_start_q(PwmConfig cfg, uint16_t dutyPct100) {
     if (cfg.pinIndex >= PIN_MAP_SIZE) cfg.pinIndex = 0;
     if (cfg.frequency == 0) cfg.frequency = 1000;
-    if (cfg.frequency > MT_SYSCLK_HZ / 2) cfg.frequency = MT_SYSCLK_HZ / 2; // Max SYSCLK/2
+    if (cfg.frequency > oc_busclk_hz() / 2) cfg.frequency = oc_busclk_hz() / 2; // Max SYSCLK/2 (runtime clock)
     if (cfg.dutyCycle > 100) cfg.dutyCycle = 100;
 
     uint32_t pin = PIN_MAP[cfg.pinIndex];
-    uint8_t effectiveDuty = (cfg.waveform == 0) ? 50 : cfg.dutyCycle;
+    if (cfg.waveform == 2) dutyPct100 = 10000u;          // DC: constant HIGH
+    if (cfg.waveform == 0) dutyPct100 = 5000u;           // square: fixed 50 %
+    if (dutyPct100 > 10000u) dutyPct100 = 10000u;
 
     if (cfg.waveform == 2) {
         // DC Waveform: Constant HIGH output (3.3V) on any pin
@@ -158,16 +210,17 @@ void pwm_gen_start(PwmConfig cfg) {
     // Fast-path for dynamic frequency/duty updates on the HW path
     if (isRunning && !outIsSw && currentConfig.pinIndex == cfg.pinIndex && currentConfig.waveform == cfg.waveform && MyTim != NULL) {
         if (currentConfig.frequency != cfg.frequency) {
-            MyTim->setOverflow(cfg.frequency, HERTZ_FORMAT);
+            pwm_set_overflow_ticks(MyTim, cfg.frequency);
         }
         uint32_t arr = MyTim->getOverflow();
-        uint32_t compare = (cfg.waveform == 0) ? ((arr + 1) / 2) : ((arr + 1) * effectiveDuty / 100);
+        uint32_t compare = (cfg.waveform == 0) ? ((arr + 1) / 2)
+                         : (uint32_t)(((uint64_t)(arr + 1) * dutyPct100) / 10000u);
         MyTim->setCaptureCompare(outChannel, compare, TICK_COMPARE_FORMAT);
         currentConfig = cfg;
         return;
     }
     pwm_gen_stop();
-    if (!pwm_out_start(pin, cfg.frequency, effectiveDuty)) {
+    if (!pwm_out_start_q(pin, cfg.frequency, dutyPct100)) {
         currentConfig = cfg;
         isRunning = false;
         return;
@@ -180,14 +233,12 @@ void pwm_gen_start(PwmConfig cfg) {
     if (cfg.waveform == 0) {
         tone(pin, cfg.frequency);
     } else {
-        analogWrite(pin, (uint32_t)effectiveDuty * 255 / 100);
+        analogWrite(pin, (uint32_t)((dutyPct100 + 50u) / 100u) * 255 / 100);
     }
     currentConfig = cfg;
     isRunning = true;
 #endif
 }
-
-void pwm_gen_sync_zero(void) { pwm_out_sync_zero(); }
 
 void pwm_gen_stop() {
 #if defined(ARDUINO_ARCH_STM32)
@@ -203,3 +254,18 @@ void pwm_gen_stop() {
 
     isRunning = false;
 }
+
+#else // !MT_HAS_PWM
+
+#include "pwm_gen.h"
+void pwm_gen_init() {}
+void pwm_gen_start(PwmConfig cfg) { (void)cfg; }
+void pwm_gen_start_q(PwmConfig cfg, uint16_t dutyPct100) { (void)cfg; (void)dutyPct100; }
+void pwm_gen_stop() {}
+bool pwm_out_start(uint32_t pin, uint32_t freqHz, uint8_t dutyPct) { (void)pin; (void)freqHz; (void)dutyPct; return false; }
+bool pwm_out_start_q(uint32_t pin, uint32_t freqHz, uint16_t dutyPct100) { (void)pin; (void)freqHz; (void)dutyPct100; return false; }
+void pwm_out_stop() {}
+void pwm_out_sync_zero() {}
+uint32_t pwm_gen_last_sync_cycle() { return 0; }
+
+#endif // MT_HAS_PWM

@@ -1,5 +1,7 @@
 // SDR Receiver (Phase 0) for MicroTester / STM32F401.
 // See sdr_rx.h for the architecture description.
+#include "board_config.h"
+#if MT_HAS_SDR
 #include "sdr_rx.h"
 #include "protocol.h"
 #include "shared_mem.h"
@@ -15,10 +17,16 @@
 
 // ------------------------------------------------------------------ memory
 // SDR is exclusive with the oscilloscope/DAC modes, so it overlays the shared
-// 48 KB pool (same union trick adc_sampler / sigma_delta_dac use).
+// 52 KB pool (same union trick adc_sampler / sigma_delta_dac use).
 #define SDR_FFT_N        1024
 #define SDR_WF_BINS      (SDR_FFT_N / 2)
-#define SDR_CAP_BYTES    24576
+// Capture ring depth. Default keeps the full 30 KB ring; when the external
+// Polyakov mixer LO runs, the first 12 KB of the shared pool hold the
+// sigma-delta DAC ring (CMD_SIGMA_DELTA_SINE, 12288 bytes) so the capture
+// ring shrinks to fit above it and never aliases the LO table.
+#define SDR_CAP_BYTES_FULL 30720
+#define SDR_CAP_BYTES_MIX  18432
+#define SDR_LO_RING_BYTES  12288
 #define SDR_AUD_RING     4096
 #define SDR_AUD_CHUNK    240
 #define SDR_LUT_N        1024
@@ -27,9 +35,7 @@
 // half the sample depth (12 ms @ 1 Msps, plenty for FFT + DDC chunks).
 // Audio samples are ALWAYS 240 per packet; payload bytes double in 12-bit.
 // Note: s_aud_wr/s_aud_rd positions count SAMPLES, byte offset = pos << shift.
-
 typedef struct {
-    uint8_t  cap[SDR_CAP_BYTES];            // DMA circular capture (8-bit bytes or 16-bit halfwords)
     float    fft_re[SDR_FFT_N];             // FFT work + input windowing
     float    fft_im[SDR_FFT_N];
     float    win[SDR_FFT_N];                // Hann window
@@ -41,10 +47,16 @@ typedef struct {
     // in place, so each packet goes out with ONE robust_write instead of two.
     uint8_t  wf_buf[3 + 2 + SDR_WF_BINS];       // [hdr][seq][meta][bins]
     uint8_t  aud_pkt[3 + 2 + SDR_AUD_CHUNK * 2]; // [hdr][seq][meta][samples] (room for int16 mode)
-} SdrMem;
+} SdrWork;
 
-typedef char sdr_size_check[(sizeof(SdrMem) <= SHARED_MEM_POOL_SIZE) ? 1 : -1];
-#define SDR ((SdrMem*)g_sharedMem.raw)
+// The capture ring lives right after SdrWork: in default mode SDR starts at
+// pool offset 0 (30 KB ring); in mixer mode SDR starts at SDR_LO_RING_BYTES
+// and gets the 18 KB ring that fits above the sigma-delta LO table.
+typedef char sdr_size_check[(sizeof(SdrWork) + SDR_CAP_BYTES_FULL <= SHARED_MEM_POOL_SIZE) ? 1 : -1];
+typedef char sdr_mix_layout_check[(SDR_LO_RING_BYTES + sizeof(SdrWork) + SDR_CAP_BYTES_MIX <= SHARED_MEM_POOL_SIZE) ? 1 : -1];
+static uint32_t s_mem_off = 0;
+#define SDR ((SdrWork*)(g_sharedMem.raw + s_mem_off))
+static inline uint8_t* sdr_cap_ptr(void) { return g_sharedMem.raw + s_mem_off + sizeof(SdrWork); }
 
 // ------------------------------------------------------------------ state
 static bool     s_running = false;
@@ -58,7 +70,7 @@ static uint16_t s_if0_hz = SDR_IF0_DEFAULT_HZ;
 static uint8_t  s_parity = 0;         // 0 = direct fold, 1 = mirrored
 
 static uint8_t  s_adc_bits = 8;       // 8 or 12: ADC resolution + DMA width + audio format
-static uint32_t s_cap_samp = SDR_CAP_BYTES;   // capture ring depth in SAMPLES
+static uint32_t s_cap_samp = SDR_CAP_BYTES_FULL;   // capture ring depth in SAMPLES
 static uint32_t s_samp_shift = 0;     // 0 (8-bit) or 1 (12-bit); byte-pos = sample << shift
 
 // Spectrum analyzer: complex DDC (I/Q, no image fold) + selectable CIC R.
@@ -99,6 +111,7 @@ static uint32_t s_last_pos = 0;
 static uint32_t s_wf_due_ms = 0;
 
 static bool     s_tables_ok = false;
+static uint32_t s_tables_off = 0xFFFFFFFFu;
 
 // Exposed by MicroTester.ino
 extern Adafruit_USBD_WebUSB usb_web;
@@ -140,22 +153,20 @@ static uint8_t sdr_adc_ch(int pin) {
 static void sdr_build_tables(void) {
     const float PI2 = 6.283185307179586f;
     for (uint16_t i = 0; i < SDR_FFT_N; i++) {
-        SDR->win[i] = 0.5f - 0.5f * cosf(PI2 * (float)i / (float)(SDR_FFT_N - 1));
+        SDR->win[i] = 0.5f - 0.5f * sine_lut_cos(PI2 * (float)i / (float)(SDR_FFT_N - 1));
     }
     for (uint16_t k = 0; k < SDR_FFT_N / 2; k++) {
-        SDR->tw_c[k] = cosf(PI2 * (float)k / (float)SDR_FFT_N);
-        SDR->tw_s[k] = sinf(PI2 * (float)k / (float)SDR_FFT_N);
+        SDR->tw_c[k] = sine_lut_cos(PI2 * (float)k / (float)SDR_FFT_N);
+        SDR->tw_s[k] = sine_lut_sin(PI2 * (float)k / (float)SDR_FFT_N);
     }
     for (uint16_t i = 0; i < SDR_LUT_N; i++) {
-        // Cosine LO table derived from the shared sine LUT: cos(p) = sin(p+90deg)
-        // = SIN256[idx + 64]. Linear interpolation restores the 1024-point
-        // phase grid (interp error ~1.2e-4 sine units, well under one q7 LSB),
-        // and the Q15->q7 conversion keeps the same +-127 range the NCO loop
-        // expects (mix gain unchanged).
-        const uint32_t b = ((uint32_t)i >> 2) + (SINE_LUT_N / 4u);
-        const int32_t a  = SIN256[b & SINE_LUT_MASK];
-        const int32_t c  = SIN256[(b + 1u) & SINE_LUT_MASK];
-        const int32_t v  = a + (((c - a) * (int32_t)(i & 3)) >> 2);
+        // Cosine LO table derived from the shared quarter-wave sine LUT:
+        // cos(p) = sin(p+90deg) = sine_lut_at(idx + SINE_LUT_QUARTER), which
+        // rebuilds the rest of the circle by symmetry. The source grid is
+        // SINE_LUT_N points (32x finer than SDR_LUT_N), so the 1024-point
+        // NCO grid samples it exactly -- no interpolation error.
+        const uint32_t b = ((uint32_t)i * SINE_LUT_N) / SDR_LUT_N + SINE_LUT_QUARTER;
+        const int32_t v  = sine_lut_at(b);
         const int32_t q  = ((v * 127) + 16384) >> 15;   // Q15 -> +-127
         SDR->nco_lut[i] = (int8_t)q;
     }
@@ -171,7 +182,18 @@ static inline uint32_t sdr_pos(void) {
 
 void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits,
                   uint8_t modeBits) {
-    if (!s_tables_ok) sdr_build_tables();
+    // modeBits bit3 (external Polyakov mixer LO) is ignored: the SDR mixer and
+    // its on-device sigma-delta sine LO are removed, so the capture ring always
+    // uses the full pool layout starting at offset 0.
+    // const bool mixLo = (modeBits & 0x08u) != 0;
+    // s_mem_off = mixLo ? SDR_LO_RING_BYTES : 0u;
+    // const uint32_t capBytes = mixLo ? SDR_CAP_BYTES_MIX : SDR_CAP_BYTES_FULL;
+    s_mem_off = 0u;
+    const uint32_t capBytes = SDR_CAP_BYTES_FULL;
+    if (!s_tables_ok || s_tables_off != s_mem_off) {
+        sdr_build_tables();
+        s_tables_off = s_mem_off;
+    }
     if (fsKHz < 200) fsKHz = SDR_FS_DEFAULT_KHZ;
     if (fsKHz > 1500) fsKHz = 1500;
     if (wfFps < 2) wfFps = 2;
@@ -183,7 +205,7 @@ void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits
     s_wf_fps = wfFps;
     s_adc_bits = adcBits;
     s_samp_shift = (adcBits == 12) ? 1 : 0;
-    s_cap_samp = SDR_CAP_BYTES >> s_samp_shift;          // same pool, half depth in 12-bit
+    s_cap_samp = capBytes >> s_samp_shift;               // same pool, half depth in 12-bit
 
     // Analyzer mode: bit0 = complex DDC, bits1-2 = CIC R code (R = 32 >> code).
     s_cplx = (modeBits & 0x01) ? 1u : 0u;
@@ -193,9 +215,9 @@ void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits
     s_aud_cap = SDR_AUD_RING / s_aud_bps;
     s_snap_cap = 2048u / s_aud_bps;                      // 1024 int8 pairs / 512 int16 pairs
 
-    s_tim_period = MT_TIM2CLK_HZ / ((uint32_t)fsKHz * 1000UL);
+    s_tim_period = oc_busclk_hz() / ((uint32_t)fsKHz * 1000UL);
     if (s_tim_period < 2) s_tim_period = 2;
-    s_fs_hz = MT_SYSCLK_HZ / s_tim_period;
+    s_fs_hz = oc_busclk_hz() / s_tim_period; // TIM2CLK == SYSCLK in both configs
 
     // Reset DSP state
     s_nco_phase = 0;
@@ -238,7 +260,7 @@ void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits
     while (DMA2_Stream0->CR & DMA_SxCR_EN);
     DMA2->LIFCR = 0x3F;
     DMA2_Stream0->PAR = (uint32_t)&ADC1->DR;
-    DMA2_Stream0->M0AR = (uint32_t)&SDR->cap[0];
+    DMA2_Stream0->M0AR = (uint32_t)sdr_cap_ptr();
     DMA2_Stream0->NDTR = s_cap_samp;             // transfers = samples
     {
         uint32_t sz = (s_adc_bits == 12) ? 1u : 0u;   // 0 = byte, 1 = halfword
@@ -356,10 +378,10 @@ static void sdr_fft(void) {
 // Capture config (DMA width, ADC RES) lives in sdr_rx_start; WF bins are
 // always 8-bit-scaled, so the browser grid needs no mode-dependent offsets.
 static void sdr_send_wf(uint32_t pos) {
-    uint32_t mask = s_cap_samp - 1;
-    uint32_t start = (pos + s_cap_samp - SDR_FFT_N) & mask;
-    const uint8_t* cap8 = SDR->cap;
-    const uint16_t* cap16 = (const uint16_t*)SDR->cap;
+    // Capture depth is not a power of two, so wrap by the real modulo.
+    uint32_t idx = (pos + s_cap_samp - SDR_FFT_N) % s_cap_samp;
+    const uint8_t* cap8 = sdr_cap_ptr();
+    const uint16_t* cap16 = (const uint16_t*)sdr_cap_ptr();
     uint32_t shift = s_samp_shift;
     float* re = SDR->fft_re;
     float* im = SDR->fft_im;
@@ -367,11 +389,12 @@ static void sdr_send_wf(uint32_t pos) {
     for (uint16_t i = 0; i < SDR_FFT_N; i++) {
         int32_t v;
         if (shift == 0) {
-            v = (int16_t)cap8[(start + i) & mask] - 128;   // -128..127
+            v = (int16_t)cap8[idx] - 128;   // -128..127
         } else {
-            v = (int16_t)cap16[(start + i) & mask] - 2048; // -2048..2047
+            v = (int16_t)cap16[idx] - 2048; // -2048..2047
             v >>= 4;               // 12-bit counts -> 8-bit scale (floor div)
         }
+        if (++idx == s_cap_samp) idx = 0;
         re[i] = (float)v * SDR->win[i];
         im[i] = 0.0f;
     }
@@ -514,28 +537,33 @@ static inline void sdr_ddc_sample_cplx(int16_t xc, int32_t out_max, int32_t out_
 }
 
 static void sdr_ddc_range(uint32_t start, uint32_t count) {
-    const uint8_t* cap8 = SDR->cap;
-    const uint16_t* cap16 = (const uint16_t*)SDR->cap;
-    const uint32_t cmask = s_cap_samp - 1;
+    const uint8_t* cap8 = sdr_cap_ptr();
+    const uint16_t* cap16 = (const uint16_t*)sdr_cap_ptr();
+    // count <= starve < s_cap_samp, so the range wraps at most once.
+    uint32_t idx = start;
     if (s_cplx) {
         if (s_samp_shift == 0) {
             for (uint32_t i = 0; i < count; i++) {
-                sdr_ddc_sample_cplx((int16_t)((int16_t)cap8[(start + i) & cmask] - 128), 127, -128);
+                sdr_ddc_sample_cplx((int16_t)((int16_t)cap8[idx] - 128), 127, -128);
+                if (++idx == s_cap_samp) idx = 0;
             }
         } else {
             for (uint32_t i = 0; i < count; i++) {
-                sdr_ddc_sample_cplx((int16_t)((int16_t)cap16[(start + i) & cmask] - 2048), 2047, -2048);
+                sdr_ddc_sample_cplx((int16_t)((int16_t)cap16[idx] - 2048), 2047, -2048);
+                if (++idx == s_cap_samp) idx = 0;
             }
         }
         return;
     }
     if (s_samp_shift == 0) {
         for (uint32_t i = 0; i < count; i++) {
-            sdr_ddc_sample_real((int16_t)((int16_t)cap8[(start + i) & cmask] - 128), 127, -128);
+            sdr_ddc_sample_real((int16_t)((int16_t)cap8[idx] - 128), 127, -128);
+            if (++idx == s_cap_samp) idx = 0;
         }
     } else {
         for (uint32_t i = 0; i < count; i++) {
-            sdr_ddc_sample_real((int16_t)((int16_t)cap16[(start + i) & cmask] - 2048), 2047, -2048);
+            sdr_ddc_sample_real((int16_t)((int16_t)cap16[idx] - 2048), 2047, -2048);
+            if (++idx == s_cap_samp) idx = 0;
         }
     }
 }
@@ -688,3 +716,16 @@ void sdr_rx_loop(void) {
         sdr_send_ddc_snap();
     }
 }
+
+#else // !MT_HAS_SDR (STM32F103 initial port)
+
+#include "sdr_rx.h"
+void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits, uint8_t modeBits) {
+    (void)fsKHz; (void)wfFps; (void)pinIdx; (void)adcBits; (void)modeBits;
+}
+void sdr_rx_stop(void) {}
+void sdr_rx_tune(uint32_t fListenHz, uint16_t if0Hz) { (void)fListenHz; (void)if0Hz; }
+void sdr_rx_loop(void) {}
+void sdr_rx_snap(void) {}
+
+#endif // MT_HAS_SDR

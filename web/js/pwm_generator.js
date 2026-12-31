@@ -63,8 +63,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Update Parameters & Waveform Canvas Preview ---
     function updateCalculationsAndPreview() {
         const waveform = parseInt(cfgSigWaveform?.value || '0');
-        const freq = Math.max(1, Math.min(42000000, parseInt(cfgSigFreq?.value || '1000')));
-        const duty = (waveform === 0) ? 50 : ((waveform === 2) ? 100 : Math.min(100, Math.max(0, parseInt(cfgSigDuty?.value || '50'))));
+        const freq = Math.max(1, Math.min(sigMaxFreq(), parseInt(cfgSigFreq?.value || '1000')));
+        const duty = (waveform === 0) ? 50 : ((waveform === 2) ? 100 : Math.min(100, Math.max(0, parseFloat(cfgSigDuty?.value || '50') || 0)));
 
         // Disable/enable controls based on waveform type
         const isDc = (waveform === 2);
@@ -77,12 +77,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (cfgSigDutyRange) cfgSigDutyRange.disabled = (waveform === 0 || isDc);
 
         // Firmware-exact duty math: the compare register holds
-        // floor((ARR + 1) * duty% / 100) ticks of high time (fixed 50% for the
-        // square wave). That is the REAL high time the timer can produce —
-        // finer input percents collapse into the same compare value.
+        // floor((ARR + 1) * duty_0.01% / 10000) ticks of high time (fixed 50%
+        // for the square wave). Duty is sent in 0.01 % units, so fine inputs
+        // actually reach the timer instead of collapsing at 1 % steps.
         const per = pwmPeriod(freq);
         const dutyRealPct = dutyRealPercent(waveform, duty, per);
-        const dutyDec = per.ticks < 100 ? 2 : (per.ticks < 2000 ? 1 : 0);
+        const dutyDec = 2;
 
         // Update Knob UI (duty knob text always shows the real duty)
         updateKnobUI(freq);
@@ -95,7 +95,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (lblSigResolution)    lblSigResolution.innerText    = 'N/A (DC)';
             if (lblSigStepPrecision) lblSigStepPrecision.innerText = 'N/A';
         } else {
-            const realFreq = SIG_TIM_CLK / (per.psc * per.ticks);   // what the timer produces
+            const realFreq = sigTimClk() / (per.psc * per.ticks);   // what the timer produces
             const periodSec = 1.0 / realFreq;
             const tHighSec  = periodSec * (dutyRealPct / 100.0);
             const tLowSec   = periodSec - tHighSec;
@@ -217,17 +217,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const pin      = parseInt(cfgSigPin?.value || '0');
         const waveform = parseInt(cfgSigWaveform?.value || '0');
-        const freq     = Math.max(1, Math.min(42000000, parseInt(cfgSigFreq?.value || '1000')));
-        const duty     = Math.min(100, Math.max(0, parseInt(cfgSigDuty?.value || '50')));
+        const freq     = Math.max(1, Math.min(sigMaxFreq(), parseInt(cfgSigFreq?.value || '1000')));
+        const duty     = Math.min(100, Math.max(0, parseFloat(cfgSigDuty?.value || '50') || 0));
+        const dutyQ    = Math.round(duty * 100);   // 0.01 % units, 0..10000
 
-        const payload = new Uint8Array(7);
+        const payload = new Uint8Array(9);
         payload[0] = pin;
         payload[1] = waveform;
         payload[2] = freq & 0xFF;
         payload[3] = (freq >> 8) & 0xFF;
         payload[4] = (freq >> 16) & 0xFF;
         payload[5] = (freq >> 24) & 0xFF;
-        payload[6] = duty;
+        payload[6] = Math.round(duty);             // legacy percent byte
+        payload[7] = dutyQ & 0xFF;                 // fine duty, 0.01 % units
+        payload[8] = (dutyQ >> 8) & 0xFF;
 
         microTester.sendCommand(CMD_SIG_START, payload);
     }
@@ -240,7 +243,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- Event Listeners for Live Inputs ---
     if (cfgSigFreq && cfgSigFreqRange) {
         cfgSigFreq.addEventListener('input', () => {
-            const freqVal = Math.max(1, Math.min(42000000, parseFloat(cfgSigFreq.value) || 1));
+            const freqVal = Math.max(1, Math.min(sigMaxFreq(), parseFloat(cfgSigFreq.value) || 1));
             if (cfgSigFreqRange) cfgSigFreqRange.value = Math.log10(freqVal);
             updateCalculationsAndPreview();
             if (isRunning) sendSigStart();
@@ -290,7 +293,7 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         const dir = e.deltaY < 0 ? 1 : -1;
         const isFast = e.shiftKey || e.ctrlKey;
-        const currentFreq = Math.max(1, Math.min(42000000, parseFloat(cfgSigFreq?.value || 1000)));
+        const currentFreq = Math.max(1, Math.min(sigMaxFreq(), parseFloat(cfgSigFreq?.value || 1000)));
 
         // Classic linear ladder (unchanged UX), Shift/Ctrl = 5x
         let step = 1;
@@ -304,7 +307,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isFast) step *= 5;
 
         // Snap to the attainable staircase so the value is exactly reproducible
-        const newFreq = Math.min(42000000, Math.max(1, currentFreq + dir * step));
+        const newFreq = Math.min(sigMaxFreq(), Math.max(1, currentFreq + dir * step));
         let snapped = quantizeFreq(newFreq);
 
         // Fine ladder steps can collapse into the same attainable entry
@@ -328,9 +331,9 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         const dir = e.deltaY < 0 ? 1 : -1;
         const isFast = e.shiftKey || e.ctrlKey;
-        const step = isFast ? 5 : 1;
-        const currentDuty = parseInt(cfgSigDuty?.value || '50');
-        const newDuty = Math.min(100, Math.max(0, currentDuty + dir * step));
+        const step = isFast ? 5 : (e.altKey ? 0.01 : 0.1);
+        const currentDuty = parseFloat(cfgSigDuty?.value || '50') || 0;
+        const newDuty = Math.round(Math.min(100, Math.max(0, currentDuty + dir * step)) * 100) / 100;
         if (cfgSigDuty) cfgSigDuty.value = newDuty;
         if (cfgSigDutyRange) cfgSigDutyRange.value = newDuty;
         updateCalculationsAndPreview();
@@ -462,14 +465,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const MAX_TURNS = 7.0;
 
     function freqToTurns(freq) {
-        freq = Math.max(1, Math.min(42000000, freq));
+        freq = Math.max(1, Math.min(sigMaxFreq(), freq));
         if (freq <= 100)        return 0.0 + (freq - 1) / 99;
         if (freq <= 1000)       return 1.0 + (freq - 100) / 900;
         if (freq <= 10000)      return 2.0 + (freq - 1000) / 9000;
         if (freq <= 100000)     return 3.0 + (freq - 10000) / 90000;
         if (freq <= 1000000)    return 4.0 + (freq - 100000) / 900000;
         if (freq <= 10000000)   return 5.0 + (freq - 1000000) / 9000000;
-        return 6.0 + (freq - 10000000) / 32000000;
+        return 6.0 + (freq - 10000000) / Math.max(1, sigMaxFreq() - 10000000);
     }
 
     function turnsToFreq(turns) {
@@ -481,7 +484,7 @@ document.addEventListener('DOMContentLoaded', () => {
         else if (turns <= 4.0) f = 10000 + (turns - 3.0) * 90000;
         else if (turns <= 5.0) f = 100000 + (turns - 4.0) * 900000;
         else if (turns <= 6.0) f = 1000000 + (turns - 5.0) * 9000000;
-        else                   f = 10000000 + (turns - 6.0) * 32000000;
+        else                   f = 10000000 + (turns - 6.0) * Math.max(1, sigMaxFreq() - 10000000);
         return Math.round(f);
     }
 
@@ -505,8 +508,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // Decimal count follows the local attainable step, so any adjacent
         // selectable value differs in the last displayed digit.
         const real = pwmRealFreq(freq);
-        const nAdj = Math.max(2, Math.round(SIG_TIM_CLK / Math.max(1e-9, real)));
-        const gap = SIG_TIM_CLK / ((nAdj + 1) * nAdj);   // local attainable step
+        const nAdj = Math.max(2, Math.round(sigTimClk() / Math.max(1e-9, real)));
+        const gap = sigTimClk() / ((nAdj + 1) * nAdj);   // local attainable step
         if (real >= 1e6) {
             const dec = gap < 10 ? 4 : 2;
             freqKnobText.innerHTML = (real / 1e6).toFixed(dec) + '<br><span style="font-size:12px; color: #94a3b8">MHz</span>';
@@ -524,7 +527,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!freqKnob) return;
         isKnobDragging = true;
         
-        const currentFreq = Math.max(1, Math.min(42000000, parseFloat(cfgSigFreq?.value || 1000)));
+        const currentFreq = Math.max(1, Math.min(sigMaxFreq(), parseFloat(cfgSigFreq?.value || 1000)));
         dragTurns = freqToTurns(currentFreq);
 
         const rect = freqKnob.getBoundingClientRect();
@@ -543,60 +546,65 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Real (timer-quantized) frequency of the generated square wave.
     // Exact mirror of STM32duino HardwareTimer::setOverflow(freq, HERTZ_FORMAT):
-    //   period_cyc = floor(84e6 / freq)            [timer ticks per period]
+    //   period_cyc = floor(CLK / freq)            [timer ticks per period]
     //   psc_factor = floor(period_cyc / 0x10000) + 1
     //   ticks      = floor(period_cyc / psc_factor)
-    //   real       = 84e6 / (psc_factor * ticks)
-    // Every PWM pin here sits on TIM1/2/3/4, all clocked at 2x APB = 84 MHz on
-    // F401, so this function predicts the firmware output to the last Hz.
-    const SIG_TIM_CLK = MT_PCLK2_HZ;
+    //   real       = CLK / (psc_factor * ticks)
+    // Every PWM pin here sits on TIM1/2/3/4, all clocked at SYSCLK (APB1=/2
+    // timer x2, APB2=/1) at every clock level (84/96/120 MHz), so this
+    // function predicts the firmware output to the last Hz.
+    // Timer clock follows the RUNNING board clock (84 stock / 96 / 120 OC):
+    // MT_PCLK2_HZ is refreshed live from PKT_OC_STATE, so read it per call.
+    function sigTimClk() { return MT_PCLK2_HZ; }
+    // Firmware clamp: pwm_gen_start caps frequency at SYSCLK/2 (runtime clock).
+    function sigMaxFreq() { return Math.floor(MT_SYSCLK_HZ / 2); }
     // Exact firmware split for a requested frequency: prescaler factor and
     // CCR-granularity ticks. setOverflow HERTZ_FORMAT computes
-    //   period_cyc = floor(84e6 / Hz);  psc = floor(pc / 65536) + 1;
+    //   period_cyc = floor(CLK / Hz);  psc = floor(pc / 65536) + 1;
     //   ticks (ARR + 1) = floor(pc / psc)
     // The duty compare register lives in this tick domain
     // (firmware: compare = (ARR + 1) * duty% / 100), so duty precision is
     // 100 / ticks percent per step and degrades as frequency grows.
     function pwmPeriod(f) {
-        f = Math.round(Math.max(1, Math.min(42000000, f)) || 1);
-        const periodCyc = Math.max(1, Math.floor(SIG_TIM_CLK / f));
+        f = Math.round(Math.max(1, Math.min(sigMaxFreq(), f)) || 1);
+        const periodCyc = Math.max(1, Math.floor(sigTimClk() / f));
         const psc = Math.floor(periodCyc / 0x10000) + 1;
         return { psc, ticks: Math.max(1, Math.floor(periodCyc / psc)) };
     }
     function pwmRealFreq(f) {
         const { psc, ticks } = pwmPeriod(f);
-        return SIG_TIM_CLK / (psc * ticks);
+        return sigTimClk() / (psc * ticks);
     }
     // Real duty the compare register yields for the input percent.
-    // Firmware: compare = floor((ARR + 1) * duty% / 100) (50% fixed for the
-    // square wave); CCR above ARR means constant high, so clamp to the period.
+    // Firmware: compare = floor((ARR + 1) * duty_0.01% / 10000) (50% fixed for
+    // the square wave); CCR above ARR means constant high, clamp to the period.
     function dutyRealPercent(waveform, dutyIn, per) {
-        const dutyEff = (waveform === 0) ? 50 : dutyIn;
-        const compare = (waveform === 2) ? per.ticks : Math.floor((per.ticks + 1) * dutyEff / 100);
+        const dutyQ = (waveform === 0) ? 5000 : Math.round(dutyIn * 100);
+        const compare = (waveform === 2) ? per.ticks : Math.floor((per.ticks + 1) * dutyQ / 10000);
         return 100 * Math.min(compare, per.ticks) / per.ticks;
     }
     // Nearest attainable ("staircase") frequency the timer can produce near
     // the wanted value. Firmware decodes a sent integer Hz s into
-    //   period_cyc = floor(84e6 / s)  [runtime uint division]
+    //   period_cyc = floor(CLK / s)  [runtime uint division]
     // so the attainable staircase entries are the canonical sent values
-    //   s(n) = floor(84e6 / n)  for n = ticks per period (>= 2, cap 42 MHz).
+    //   s(n) = floor(CLK / n)  for n = ticks per period (>= 2, cap SYSCLK/2).
     // pwmRealFreq(s(n)) is a fixed point there: re-snapping never drifts the
     // knob value (quantizeCore used twice settles rare sub-10 kHz pc shifts).
     function quantizeCore(x) {
-        x = Math.max(1, Math.min(42000000, Math.round(x) || 1));
+        x = Math.max(1, Math.min(sigMaxFreq(), Math.round(x) || 1));
         // n0 is the entry at/above x (CLK/n0 >= x); the entry below is n0+1.
         // The n0-1 entry is always farther than n0 when x < CLK/n0, so two
         // candidates suffice.
-        const n0 = Math.max(2, Math.floor(SIG_TIM_CLK / x));
-        let bestS = Math.floor(SIG_TIM_CLK / n0);          // entry at/above x
+        const n0 = Math.max(2, Math.floor(sigTimClk() / x));
+        let bestS = Math.floor(sigTimClk() / n0);          // entry at/above x
         let bestErr = Math.abs(pwmRealFreq(bestS) - x);
-        const sDn = Math.floor(SIG_TIM_CLK / (n0 + 1));    // entry below x
+        const sDn = Math.floor(sigTimClk() / (n0 + 1));    // entry below x
         const errDn = Math.abs(pwmRealFreq(sDn) - x);
         if (errDn < bestErr) { bestErr = errDn; bestS = sDn; }
         return bestS;
     }
     function quantizeFreq(freq) {
-        freq = Math.max(1, Math.min(42000000, Math.round(freq) || 1));
+        freq = Math.max(1, Math.min(sigMaxFreq(), Math.round(freq) || 1));
         // below ~13 kHz attainable entries are < 2 Hz apart (comparable with
         // the floor-rounding offset of canonical sent values) — snapping there
         // fights fractal pc-band edges; send the rounded value, the display
@@ -615,14 +623,28 @@ document.addEventListener('DOMContentLoaded', () => {
     // Jump target to the adjacent attainable entry (period = n timer ticks):
     // filled in when a classic ladder step lands inside the same entry.
     function nextAttainable(f, dir) {
-        f = Math.max(1, Math.min(42000000, Math.round(f) || 1));
-        const n = Math.max(2, Math.floor(SIG_TIM_CLK / f));
+        f = Math.max(1, Math.min(sigMaxFreq(), Math.round(f) || 1));
+        const n = Math.max(2, Math.floor(sigTimClk() / f));
         if (dir > 0) {
-            return n <= 2 ? null : Math.floor(SIG_TIM_CLK / (n - 1));   // cap 42 MHz
+            return n <= 2 ? null : Math.floor(sigTimClk() / (n - 1));   // cap SYSCLK/2
         }
-        const s = Math.floor(SIG_TIM_CLK / (n + 1));
+        const s = Math.floor(sigTimClk() / (n + 1));
         return s >= 1 ? s : null;
     }
+
+    // Board clock changed (stock <-> OC, via PKT_OC_STATE): the attainable
+    // staircase and the frequency cap move with SYSCLK, so re-snap the
+    // current value onto the new schedule and repaint knob/readouts.
+    window.addEventListener('mt-clock-changed', () => {
+        if (cfgSigFreq) {
+            const cur = Math.max(1, Math.min(sigMaxFreq(), parseFloat(cfgSigFreq.value) || 1000));
+            const snapped = quantizeFreq(cur);
+            if (snapped !== parseFloat(cfgSigFreq.value)) cfgSigFreq.value = snapped;
+        }
+        const f = Math.max(1, Math.min(sigMaxFreq(), parseFloat(cfgSigFreq?.value || 1000)));
+        updateKnobUI(f);
+        updateCalculationsAndPreview();
+    });
 
     function handleKnobMove(e) {
         if (!isKnobDragging || !freqKnob) return;
@@ -694,8 +716,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // Text shows the REAL duty the compare register yields at this
         // frequency (nominal display percent collapses into compare ticks),
         // with enough decimals to distinguish adjacent attainable steps.
-        const shown = (realPct === undefined) ? Math.round(duty) : realPct;
-        const dec = ticks === undefined ? 0 : (ticks < 100 ? 2 : (ticks < 2000 ? 1 : 0));
+        const shown = (realPct === undefined) ? duty : realPct;
+        const dec = 2;
         dutyKnobTextPwm.innerHTML = shown.toFixed(dec) + '<br><span style="font-size:12px; color: #94a3b8">%</span>';
 
         if (dutyKnobPwm) {
@@ -744,8 +766,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         lastDutyAnglePwm = currentAngle;
 
-        const currentDuty = Math.max(0, Math.min(100, parseFloat(cfgSigDuty?.value || 50)));
-        const newDuty = Math.max(0, Math.min(100, Math.round(currentDuty + delta / 3.6)));
+        const currentDuty = Math.max(0, Math.min(100, parseFloat(cfgSigDuty?.value || 50) || 0));
+        const newDuty = Math.max(0, Math.min(100, Math.round((currentDuty + delta / 3.6) * 100) / 100));
 
         if (cfgSigDuty && parseFloat(cfgSigDuty.value) !== newDuty) {
             cfgSigDuty.value = newDuty;
@@ -769,16 +791,16 @@ document.addEventListener('DOMContentLoaded', () => {
             e.preventDefault();
             const dir = e.deltaY < 0 ? 1 : -1;
 
-            // One wheel tick = one attainable duty step: 100/ticks percent,
-            // where ticks follow the current frequency (13% per tick at
-            // 10.5 MHz, 2% at 1 MHz, 1% below ~100 kHz). Ctrl/Shift = 5 ticks.
-            const freq = Math.max(1, Math.min(42000000, parseInt(cfgSigFreq?.value || '1000')));
+            // One wheel tick = one attainable duty step (0.01 % grid, capped
+            // at the timer's real compare-register step 100/ticks percent).
+            // Ctrl/Shift = 5 ticks.
+            const freq = Math.max(1, Math.min(sigMaxFreq(), parseInt(cfgSigFreq?.value || '1000')));
             const per = pwmPeriod(freq);
-            let step = Math.max(1, Math.ceil(100.0 / per.ticks));
+            let step = Math.max(0.01, Math.round((100.0 / per.ticks) * 100) / 100);
             if (e.shiftKey || e.ctrlKey) step *= 5;
 
-            const currentDuty = Math.max(0, Math.min(100, parseFloat(cfgSigDuty?.value || 50)));
-            let newDuty = Math.max(0, Math.min(100, currentDuty + dir * step));
+            const currentDuty = Math.max(0, Math.min(100, parseFloat(cfgSigDuty?.value || 50) || 0));
+            let newDuty = Math.max(0, Math.min(100, Math.round((currentDuty + dir * step) * 100) / 100));
 
             // Skip percent values that collapse into the same compare register
             // value (no-op ticks at tick boundaries, e.g. 91%->100% at 8 ticks
@@ -787,7 +809,7 @@ document.addEventListener('DOMContentLoaded', () => {
             while (newDuty !== (dir > 0 ? 100 : 0) &&
                    dutyRealPercent(1, newDuty, per) === dutyRealPercent(1, currentDuty, per) &&
                    guard++ < 5) {
-                newDuty = Math.max(0, Math.min(100, newDuty + dir * step));
+                newDuty = Math.max(0, Math.min(100, Math.round((newDuty + dir * step) * 100) / 100));
             }
 
             if (cfgSigDuty) {

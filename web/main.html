@@ -369,6 +369,366 @@
             color: var(--text-muted, #94a3b8);
             line-height: 1.55;
         }
+
+        /* Calculator page */
+        .calc-section {
+            background: rgba(15, 23, 42, 0.75);
+            border: 1px solid #1e293b;
+            border-radius: 10px;
+            padding: 14px 16px;
+            margin-bottom: 12px;
+        }
+        .calc-section h4 {
+            margin: 0 0 10px 0;
+            color: #38bdf8;
+            font-size: 13px;
+        }
+        .calc-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+        .calc-row label {
+            min-width: 92px;
+            font-size: 12px;
+            color: #cbd5e1;
+        }
+        .calc-row input, .calc-row select {
+            background: #0b1220;
+            border: 1px solid #334155;
+            color: #f8fafc;
+            border-radius: 6px;
+            padding: 6px 8px;
+            font-size: 12px;
+            font-family: 'JetBrains Mono', monospace;
+        }
+        .calc-row input { width: 110px; }
+        .calc-row input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+        .calc-row input[type="number"]::-webkit-outer-spin-button,
+        .calc-row input[type="number"]::-webkit-inner-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+        .calc-row select { width: 76px; }
+        .calc-row .calc-wide { flex: 1; min-width: 180px; }
+        .calc-note {
+            font-size: 11px;
+            color: #64748b;
+            margin: 6px 0 0 0;
+            line-height: 1.5;
+        }
+        .calc-out {
+            margin-top: 8px;
+            padding: 9px 11px;
+            background: rgba(56, 189, 248, 0.08);
+            border: 1px solid rgba(56, 189, 248, 0.25);
+            border-radius: 7px;
+            color: #e2e8f0;
+            font-size: 12px;
+            line-height: 1.7;
+            font-family: 'JetBrains Mono', monospace;
+        }
+        .calc-hint { color: #f59e0b; }
+        .calc-apply {
+            margin-left: 6px;
+            padding: 1px 8px;
+            font-size: 11px;
+            font-family: 'JetBrains Mono', monospace;
+            color: #7dd3fc;
+            background: rgba(56, 189, 248, 0.12);
+            border: 1px solid rgba(56, 189, 248, 0.4);
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        .calc-apply:hover { background: rgba(56, 189, 248, 0.25); }
+        .calc-apply:disabled { opacity: 0.45; cursor: default; }
+        .calc-inline-btn {
+            padding: 3px 8px;
+            font-size: 11px;
+            color: #cbd5e1;
+            background: rgba(15, 23, 42, 0.75);
+            border: 1px solid #334155;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        .calc-inline-btn:hover { border-color: #38bdf8; color: #f8fafc; }
+
+        /* Scheme chooser */
+        .calc-scheme-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+            gap: 14px;
+        }
+        .calc-scheme-card {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            text-align: left;
+            padding: 12px;
+            background: rgba(15, 23, 42, 0.7);
+            border: 1px solid rgba(56, 189, 248, 0.22);
+            border-radius: 12px;
+            color: #e2e8f0;
+            cursor: pointer;
+            font-family: inherit;
+            transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+        }
+        .calc-scheme-card:hover {
+            border-color: #38bdf8;
+            background: rgba(56, 189, 248, 0.08);
+            transform: translateY(-1px);
+        }
+        .calc-scheme-preview {
+            height: 92px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(2, 6, 23, 0.55);
+            border: 1px solid rgba(148, 163, 184, 0.12);
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .calc-scheme-preview svg {
+            width: 100%;
+            height: 86px;
+            display: block;
+        }
+        .calc-scheme-name {
+            font-size: 13px;
+            font-weight: 600;
+            color: #f8fafc;
+        }
+        .calc-scheme-desc {
+            font-size: 11px;
+            line-height: 1.45;
+            color: #94a3b8;
+        }
+        .calc-work-head {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 14px;
+            flex-wrap: wrap;
+        }
+        .calc-work-title {
+            font-size: 16px;
+            font-weight: 600;
+            color: #38bdf8;
+        }
+        .calc-layout {
+            display: grid;
+            grid-template-columns: 220px minmax(0, 1fr);
+            gap: 16px;
+            align-items: start;
+        }
+        @media (max-width: 720px) {
+            .calc-layout { grid-template-columns: 1fr; }
+        }
+        .calc-schematic {
+            background: rgba(2, 6, 23, 0.55);
+            border: 1px solid rgba(56, 189, 248, 0.15);
+            border-radius: 10px;
+            padding: 10px;
+        }
+        .calc-schematic svg {
+            width: 100%;
+            height: auto;
+            display: block;
+        }
+        .calc-schematic-caption {
+            margin-top: 6px;
+            font-size: 10px;
+            line-height: 1.5;
+            color: #94a3b8;
+            text-align: center;
+        }
+        .calc-graph-wrap {
+            margin-top: 14px;
+            padding: 8px 10px 6px;
+            background: rgba(2, 6, 23, 0.45);
+            border: 1px solid rgba(56, 189, 248, 0.15);
+            border-radius: 10px;
+        }
+        .calc-graph-wrap canvas {
+            width: 100%;
+            height: 200px;
+            display: block;
+            cursor: crosshair;
+        }
+        .calc-graph-caption {
+            margin-top: 4px;
+            font-size: 10px;
+            color: #64748b;
+            text-align: center;
+        }
+        .calc-comp-list {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(165px, 1fr));
+            gap: 8px;
+            margin-top: 12px;
+        }
+        .calc-comp-pill {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 2px 8px;
+            padding: 7px 10px;
+            background: rgba(15, 23, 42, 0.75);
+            border: 1px solid rgba(56, 189, 248, 0.22);
+            border-radius: 8px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .calc-comp-pill:hover {
+            border-color: #38bdf8;
+        }
+        .calc-comp-pill.copied {
+            border-color: #4ade80;
+        }
+        .calc-comp-ideal {
+            flex-basis: 100%;
+            font-size: 10px;
+            color: #94a3b8;
+        }
+        .calc-row input:focus,
+        .calc-row select:focus {
+            outline: none;
+            border-color: #38bdf8;
+            box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+        }
+        .calc-comp-name {
+            color: #94a3b8;
+            white-space: nowrap;
+        }
+        .calc-comp-val {
+            color: #e2e8f0;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        /* Frequency Response calibration chooser modal */
+        .fr-cal-sec {
+            margin-bottom: 16px;
+        }
+        .fr-cal-sec-title {
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            text-transform: uppercase;
+            color: #38bdf8;
+            margin-bottom: 8px;
+        }
+        .fr-cal-ets-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-bottom: 16px;
+            padding: 10px 12px;
+            border-radius: 10px;
+            border: 1px solid rgba(56, 189, 248, 0.3);
+            background: rgba(56, 189, 248, 0.07);
+        }
+        .fr-cal-ets-bar.off {
+            border-color: rgba(245, 158, 11, 0.35);
+            background: rgba(245, 158, 11, 0.07);
+        }
+        .fr-cal-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 7px 10px;
+            border: 1px solid #1e293b;
+            border-radius: 8px;
+            background: rgba(30, 41, 59, 0.35);
+            cursor: pointer;
+            font-size: 12px;
+            color: #cbd5e1;
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .fr-cal-pill:hover {
+            border-color: #38bdf8;
+        }
+        .fr-cal-pill.selected {
+            border-color: #38bdf8;
+            background: rgba(56, 189, 248, 0.12);
+            color: #f8fafc;
+        }
+        .fr-cal-pill input {
+            accent-color: #38bdf8;
+            margin: 0;
+        }
+        .fr-cal-pill input:disabled + span {
+            opacity: 0.45;
+        }
+        .fr-cal-mode-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 8px;
+        }
+        @media (max-width: 640px) {
+            .fr-cal-mode-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+        .fr-cal-card {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            padding: 10px 12px;
+            border: 1px solid #1e293b;
+            border-radius: 10px;
+            background: rgba(30, 41, 59, 0.35);
+            cursor: pointer;
+            transition: border-color 0.15s ease, background 0.15s ease;
+        }
+        .fr-cal-card:hover {
+            border-color: #38bdf8;
+        }
+        .fr-cal-card.selected {
+            border-color: #38bdf8;
+            background: rgba(56, 189, 248, 0.12);
+            box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+        }
+        .fr-cal-card input {
+            margin: 3px 0 0 0;
+            accent-color: #38bdf8;
+            flex: 0 0 auto;
+        }
+        .fr-cal-card-title {
+            font-size: 13px;
+            font-weight: 600;
+            color: #f8fafc;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 6px;
+        }
+        .fr-cal-card-range {
+            font-size: 10px;
+            font-weight: 500;
+            color: #7dd3fc;
+            white-space: nowrap;
+        }
+        .fr-cal-card-sub {
+            font-size: 11px;
+            color: #94a3b8;
+            line-height: 1.45;
+            margin-top: 2px;
+        }
+        .fr-cal-hint {
+            padding: 10px 12px;
+            border-radius: 8px;
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: rgba(15, 23, 42, 0.6);
+            font-size: 12px;
+            line-height: 1.55;
+            color: #cbd5e1;
+        }
     </style>
 </head>
 
@@ -528,6 +888,25 @@
             </nav>
 
             <div class="sidebar-bottom">
+                <button class="nav-item" data-panel="calculator" title="Calculator">
+                    <span class="nav-item-icon">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="4" y="2" width="16" height="20" rx="2" />
+                            <line x1="8" y1="6" x2="16" y2="6" />
+                            <line x1="8" y1="11" x2="8.01" y2="11" />
+                            <line x1="12" y1="11" x2="12.01" y2="11" />
+                            <line x1="16" y1="11" x2="16.01" y2="11" />
+                            <line x1="8" y1="15" x2="8.01" y2="15" />
+                            <line x1="12" y1="15" x2="12.01" y2="15" />
+                            <line x1="16" y1="15" x2="16.01" y2="15" />
+                            <line x1="8" y1="19" x2="8.01" y2="19" />
+                            <line x1="12" y1="19" x2="16" y2="19" />
+                        </svg>
+                    </span>
+                    <span>Calculator</span>
+                </button>
+                <div class="nav-divider"></div>
                 <button class="nav-item" data-panel="settings" title="Settings">
                     <span class="nav-item-icon">
                         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
@@ -544,7 +923,7 @@
 
             <div class="sidebar-footer">
                 <div class="text-xs text-muted" style="text-align: center;">
-                    MicroTester v1.7
+                    MicroTester v1.8
                 </div>
             </div>
         </aside>
@@ -966,10 +1345,10 @@
                                 <select id="cfgOscMode">
                                     <option value="realtime" selected>Real-time (≤3.8 MHz)</option>
                                     <option value="ets">ETS (5/10/20 MHz)</option>
-                                    <option value="autohf">Auto HF (alias + undersample)</option>
-                                    <option value="alias">Aliasing (carrier finder, ≤ ~12 MHz)</option>
-                                    <option value="malias">Aliasing manual (zone)</option>
-                                    <option value="usample">Undersample (manual carrier)</option>
+                                    <option value="autohf" data-experimental="1">Auto HF (alias + undersample) — Experimental</option>
+                                    <option value="alias" data-experimental="1">Aliasing (carrier finder, ≤ ~12 MHz) — Experimental</option>
+                                    <option value="malias" data-experimental="1">Aliasing manual (zone) — Experimental</option>
+                                    <option value="usample" data-experimental="1">Undersample (manual carrier) — Experimental</option>
                                 </select>
                             </div>
                             <div class="config-field">
@@ -984,7 +1363,11 @@
                                     <option value="1000">1 MHz (Realtime)</option>
                                     <option value="2000">2 MHz (Realtime)</option>
                                     <option value="2800">2.8 MHz (Max Realtime / 12-bit)</option>
-                                    <option value="3818">3.8 MHz (Max Realtime / 8-bit)</option>
+                                    <option value="3200">3.2 MHz (Max Realtime / 12-bit OC)</option>
+                                    <option value="3818">3.8 MHz (Max Realtime / 8-bit, Nyq ≈ 1.91 MHz)</option>
+                                    <option value="4000">4 MHz (Max Realtime / 12-bit 120MHz, Nyq 2.0 MHz)</option>
+                                    <option value="4360">4.36 MHz (Max Realtime / 8-bit 96MHz OC, Nyq ≈ 2.18 MHz)</option>
+                                    <option value="5454">5.45 MHz (Max Realtime / 8-bit 120MHz OC, Nyq ≈ 2.73 MHz)</option>
                                     <option value="5000">5 MHz (ETS, step 200ns)</option>
                                     <option value="10000">10 MHz (ETS, step 100ns)</option>
                                     <option value="20000">20 MHz (ETS, step 50ns)</option>
@@ -1074,10 +1457,11 @@
                                     <select id="cfgOscFftSize">
                                         <option value="128">128 points</option>
                                         <option value="256">256 points</option>
-                                        <option value="512" selected>512 points</option>
-                                        <option value="1024">1024 points</option>
+                                        <option value="512">512 points</option>
+                                        <option value="1024" selected>1024 points</option>
+                                        <option value="2048">2048 points</option>
                                     </select>
-                                    <div class="text-xs text-muted">Limited by the frame length the device sends</div>
+
                                 </div>
                                 <div class="config-field">
                                     <label>Vertical Span</label>
@@ -1096,14 +1480,7 @@
                                     </label>
                                 </div>
                             </div>
-                            <div class="text-xs text-muted" style="margin-top: 10px;">
-                                The spectrum is computed in the browser from the very same frames the
-                                waveform is drawn from (Hann window + FFT), so no firmware change is
-                                needed. Click on the spectrum to place a marker.<br>
-                                When the frame is decimated by the device (a slow time base), the
-                                amplitudes come from a peak-detect envelope and read a few percent
-                                low - zoom in for exact values.
-                            </div>
+
                         </div>
                     </div>
 
@@ -1162,6 +1539,17 @@
                             <button class="btn btn-success btn-sm" id="btnCompTest">
                                 Test Component
                             </button>
+                            <select id="compTestType"
+                                title="Component type to test: Auto detects any part; the others accept only that component family"
+                                style="padding: 4px 8px; font-size: 12px;">
+                                <option value="auto" selected>Auto</option>
+                                <option value="resistor">Resistor</option>
+                                <option value="capacitor">Capacitor</option>
+                                <option value="inductor">Inductor</option>
+                                <option value="diode">Diodes</option>
+                                <option value="bjt">BJT</option>
+                                <option value="mosfet">MOSFET</option>
+                            </select>
                             <button class="btn btn-outline btn-sm" id="btnCompStop">
                                 Cancel
                             </button>
@@ -1170,7 +1558,7 @@
                                 pF Mode
                             </button>
                             <button class="btn btn-outline btn-sm" id="btnLcMode"
-                                title="LC resonant tank: PWM sweep measurement of f0, then solves L and/or C of a parallel L||C tank wired across two probes. Enter a known C or L for higher precision.">
+                                title="LC resonant tank: scans all probe pairs by DC resistance to find the pair the tank is wired across (any of TP1/TP2/TP3), then PWM-sweeps it for f0 and solves L and/or C of the parallel L||C tank. Enter a known C or L for higher precision.">
                                 LC Mode
                             </button>
                             <select id="lcKnownSel" title="Which tank element is known (wired across the DUT). The other element is computed from the resonance frequency."
@@ -1296,7 +1684,7 @@
                                     <span>Inductors & Coils</span>
                                 </div>
                                 <div style="font-size: 12px; color: var(--text-muted); line-height: 1.4;">
-                                    • Inductance (L): 200 µH .. 1000 H<br>
+                                    • Inductance (L): 20 µH .. 1000 H<br>
                                     • DC Resistance (Rdc), Q Factor & Reactance (XL)
                                 </div>
                             </div>
@@ -1341,7 +1729,7 @@
                             </span>
                         </div>
                         <div style="font-size: 12px; color: #7dd3fc; margin-top: 8px; line-height: 1.5;">
-                            For LC measurements, connect the tank between <strong>TP1 and TP2</strong> (drive on TP2, sense on TP1 via the 680Ω return). Measurement works for coils with resonance up to 1 MHz.
+                            For LC measurements, connect the tank between <strong>TP1 and TP2</strong> (drive on TP2, sense on TP1 via the 680Ω return). Measurement works for coils with resonance up to 2.0 MHz at 120 MHz clock (1.4/1.6 MHz at 84/96 MHz).
                         </div>
                         <table style="margin-top: 10px; border-collapse: collapse; font-size: 12px; color: #7dd3fc; line-height: 1.5;">
                             <tr>
@@ -1490,37 +1878,8 @@
                                 </select>
                             </div>
 
-                            <div class="config-field" style="min-width: 190px;"
-                                title="External Polyakov mixer (2 antiparallel Schottky diodes, 2nd-harmonic conversion): IF = RF − 2·LO. LO is the device's own exact Σ-Δ sine on PB5 through the π-filter: f_LO = (f − 8 kHz)/2, realized within 0.005 Hz up to 15 MHz (π-filter design ceiling; the whole 3–30 MHz HF range is covered).">
-                                <label>Mixer (Polyakov, 2nd harm.)</label>
-                                <select id="sdrMixMode">
-                                    <option value="0" selected>Off (direct ADC)</option>
-                                    <option value="1">On — LO = Σ-Δ sine (PB5)</option>
-                                </select>
-                            </div>
-
-                            <div class="config-field" id="sdrMixLoField" style="min-width: 170px; display: none;"
-                                title="Σ-Δ sine LO (PB5, hardwired SPI1-MOSI lane) drives the mixer through the π-filter 200 pF / 1 µH / 200 pF + image trap, then the diode pair; PA5 is the kept SPI clock — do not jumper it. LO amplitude ~0.75 × 3.3 V ≈ 0.9 V before the filter.">
-                                <label>MIX LO out · <span id="sdrMixerLo" style="color: #4ade80;"></span></label>
-                                <div style="color: #cbd5e1; font-size: 12px; padding-top: 4px;">PB5 (Σ-Δ sine)</div>
-                            </div>
-
-                            <div class="config-field" id="sdrMixModeField" style="min-width: 150px; display: none;"
-                                title="Auto: the LO follows the tuned frequency (window = 2*LO .. 2*LO + fs/2), every parking is exact. Aligned: the LO is locked to the fs/2 grid (j*500 kHz @ fs 1000k), so LO feedthrough and all products alias onto the screen edges; windows repeat every fs (anchor 2*LO), mirrored MIR windows are part of the same grid; slots without any usable grid window keep the nearest grid node — ALG GAP in the status, no off-grid windows ever. Manual: you set the LO yourself (exact as typed); GAP in the status means the channel fell outside that window.">
-                                <label>LO mode</label>
-                                <select id="sdrMixLoMode">
-                                    <option value="auto" selected>Auto — follow tune</option>
-                                    <option value="aligned">Aligned — fs grid</option>
-                                    <option value="manual">Manual</option>
-                                </select>
-                            </div>
-
-                            <div class="config-field" id="sdrMixManualField" style="min-width: 120px; display: none;"
-                                title="LO in MHz, exact as typed (2 kHz .. 15 MHz, the mixer π-filter design ceiling; the generator itself can do 21 MHz but the mixer parking never asks above 15). Applies on Enter/blur; starts the new LO at once when the SDR runs. GAP = channel outside the window.">
-                                <label>Manual LO (MHz)</label>
-                                <input id="sdrMixLoMhz" type="number" min="0.002" max="15" step="0.001"
-                                    placeholder="auto" style="width: 100%;">
-                            </div>
+                            <!-- SDR mixer (Polyakov external mixer + Σ-Δ LO on PB5) removed.
+                                 SDR now always uses the direct ADC input. -->
 
                             <div class="config-field" style="min-width: 110px;">
                                 <label>Sample rate (fs)</label>
@@ -1709,6 +2068,27 @@
                             <button class="btn btn-danger btn-sm" id="btnFrStop" disabled>
                                 Stop
                             </button>
+                            <button class="btn btn-primary btn-sm" id="btnFrCalibOpenFr"
+                                style="background: rgba(56, 189, 248, 0.18); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.45);"
+                                title="Open FR calibration menu: choose mode, channels, points and oversampling">
+                                Calibrate…
+                            </button>
+                            <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; cursor: pointer; margin: 0;"
+                                title="Repeat the sweep with current settings until Stop (unchecking ends after the current pass)">
+                                <input type="checkbox" id="cfgFrContinuous">
+                                Continuous sweep
+                            </label>
+                            <!-- VNA DISABLED (temporarily commented out): FR/VNA toggle
+                            <label class="st-toggle" style="margin-left: 4px;"
+                                title="Switch the panel between Frequency Response (FR) and VNA">
+                                <input type="checkbox" id="cfgFrVna">
+                                <span class="st-track">
+                                    <span class="st-label st-on">VNA</span>
+                                    <span class="st-label st-off">FR</span>
+                                    <span class="st-thumb"></span>
+                                </span>
+                            </label>
+                            /VNA DISABLED -->
                         </div>
                         <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
                             <!-- View mode buttons -->
@@ -1717,7 +2097,7 @@
                                 <button class="btn btn-sm fr-view-toggle" id="btnFrViewPhase" style="padding: 3px 8px; font-size: 11px; border-radius: 0; border: none;">Phase</button>
                                 <button class="btn btn-sm fr-view-toggle" id="btnFrViewBoth" style="padding: 3px 8px; font-size: 11px; border-radius: 0; border: none;">Bode</button>
                             </div>
-                            <span class="text-xs text-muted" id="lblFrRange"></span>
+                            <span class="text-xs text-muted" id="lblFrRange" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;"></span>
                         </div>
                     </div>
 
@@ -1748,10 +2128,12 @@
                                     <select id="cfgFrMode">
                                         <option value="diode">Diode (Meander PA8, Diode Detector, 10 Hz – 42 MHz)
                                         </option>
-                                        <option value="direct" selected>Direct (Meander TP2→TP1 via 680Ω, Goertzel, 10 Hz – 1 MHz)</option>
-                                        <option value="direct470">Direct (Meander TP2→TP1 via 470k, Goertzel, 10 Hz – 1 MHz)</option>
-                                        <option value="direct8">Direct (Meander, Goertzel, PB0+PA8 -&gt; GND 10Hz-1MHz)</option>
-                                        <option value="sine">Sine (Σ-Δ DAC PB5, Goertzel, 10 Hz – 1 MHz)
+                                        <option value="direct" selected>Direct (Meander TP2→TP1 via 680Ω, Goertzel, 10 Hz - 1.4/1.6/2.0 MHz (84/96/120 MHz))</option>
+                                        <option value="direct470">Direct (Meander TP2→TP1 via 470k, Goertzel, 10 Hz - 1.4/1.6/2.0 MHz (84/96/120 MHz))</option>
+                                        <option value="direct8">Direct (Meander, Goertzel, PB0+PA8 -&gt; GND 10 Hz - 1.4/1.6/2.0 MHz (84/96/120 MHz))</option>
+                                        <option value="sine">Sine (Σ-Δ DAC PB5, Goertzel, 10 Hz - 1.4/1.6/2.0 MHz (84/96/120 MHz))
+                                        </option>
+                                        <option value="sinehs">Sine HS (Σ-Δ DAC PB5, Goertzel, realtime ceiling; ETS ON → 15 MHz)
                                         </option>
                                     </select>
                                 </div>
@@ -1764,8 +2146,8 @@
                                         <option value="8">8x (8 captures)</option>
                                         <option value="16">16x (16 captures)</option>
                                         <option value="32">32x (32 captures)</option>
-                                        <option value="64">64x (64 captures)</option>
-                                        <option value="128" selected>128x (128 captures — Default)</option>
+                                        <option value="64">64x (64 captures, time-capped)</option>
+                                        <option value="128" selected>128x (128 captures, time-capped - Default)</option>
                                     </select>
                                 </div>
                                 <div class="config-field">
@@ -1779,7 +2161,10 @@
                                     <span class="text-xs text-muted"
                                         style="margin-right: 2px; font-weight: 600;">Sweep:</span>
                                     <button class="btn btn-outline btn-sm fr-preset-btn" data-mode="sine" data-fmin="10"
-                                        data-fmax="1000000" style="padding: 2px 6px; font-size: 11px;">Sine
+                                        data-fmax="max" style="padding: 2px 6px; font-size: 11px;">Sine
+                                        Full</button>
+                                    <button class="btn btn-outline btn-sm fr-preset-btn" data-mode="sinehs" data-fmin="10"
+                                        data-fmax="max" style="padding: 2px 6px; font-size: 11px;">Sine HS
                                         Full</button>
                                     <button class="btn btn-outline btn-sm fr-preset-btn" data-mode="diode"
                                         data-fmin="10" data-fmax="42000000"
@@ -1837,14 +2222,49 @@
                                             <circle id="knobFrFmaxThumb" cx="50" cy="10" r="8" fill="#ffffff" />
                                         </svg>
                                         <div class="knob-value" id="knobFrFmaxText" style="font-size: 24px;">
-                                            1.00<br><span style="font-size:13px; color: #94a3b8">MHz</span></div>
+                                            1.40<br><span style="font-size:13px; color: #94a3b8">MHz</span></div>
                                     </div>
-                                    <input type="text" id="cfgFrFmax" value="1000000" inputmode="numeric"
+                                    <input type="text" id="cfgFrFmax" value="1400000" inputmode="numeric"
                                         style="width: 95px; font-size: 13px;" title="Scroll mouse wheel to change" />
                                 </div>
                             </div>
                         </div>
                     </div>
+
+                    <!-- VNA DISABLED (temporarily commented out): VNA configuration card
+                    <div class="card" id="cardFrVna" style="display: none; padding: 12px 20px;">
+                        <div class="config-title">VNA Configuration</div>
+                        <div style="display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-end;">
+                            <div class="config-field" style="min-width: 230px;">
+                                <label>Measurement</label>
+                                <select id="cfgVnaType">
+                                    <option value="s21" selected>S21 - Transmission (THRU normalize)</option>
+                                    <option value="s11">S11 - Reflection (series Rs, SOL)</option>
+                                </select>
+                            </div>
+                            <div class="config-field" id="fldVnaRs" style="min-width: 120px;">
+                                <label>Series Rs (Ohm)</label>
+                                <input type="number" id="cfgVnaRs" value="50" min="1" step="0.1" style="width: 110px;">
+                            </div>
+                            <div class="config-field" style="min-width: 120px;">
+                                <label>System Z0 (Ohm)</label>
+                                <input type="number" id="cfgVnaZ0" value="50" min="1" step="0.1" style="width: 110px;">
+                            </div>
+                            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+                                <button class="btn btn-primary btn-sm" id="btnVnaCalThru"
+                                    style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
+                                    Calibrate THRU
+                                </button>
+                                <button class="btn btn-primary btn-sm" id="btnVnaCalOpen" style="display: none;">Cal OPEN</button>
+                                <button class="btn btn-primary btn-sm" id="btnVnaCalShort" style="display: none;">Cal SHORT</button>
+                                <button class="btn btn-primary btn-sm" id="btnVnaCalLoad" style="display: none;">Cal LOAD</button>
+                                <button class="btn btn-outline btn-sm" id="btnVnaCalClear">Clear VNA cal</button>
+                            </div>
+                            <span id="lblVnaCalStatus" class="text-xs" style="font-weight: 600;"></span>
+                        </div>
+                        <div class="text-xs text-muted" id="lblVnaHint" style="margin-top: 10px; line-height: 1.5;"></div>
+                    </div>
+                    /VNA DISABLED -->
 
                     <!-- Debug Log Card (toggled from Settings) -->
                     <div class="card" id="frDebugLogCard" style="display: none; padding: 12px 16px;">
@@ -2011,9 +2431,9 @@
                                             50<br><span style="font-size:12px; color: #94a3b8">%</span></div>
                                     </div>
                                     <div style="display: flex; flex-direction: column; gap: 4px;">
-                                        <input type="number" id="cfgSigDuty" value="50" min="0" max="100"
-                                            style="width: 65px; font-size: 13px;"
-                                            title="Scroll mouse wheel to change duty cycle">
+                                        <input type="number" id="cfgSigDuty" value="50" min="0" max="100" step="0.01"
+                                            style="width: 75px; font-size: 13px;"
+                                            title="Duty cycle, 0.01 % steps (scroll mouse wheel)">
                                         <input type="range" id="cfgSigDutyRange" min="0" max="100" value="50"
                                             style="display: none;">
                                     </div>
@@ -2673,30 +3093,18 @@
                                 <p class="text-sm text-muted" id="frCalibLive"
                                     style="margin-bottom: 16px; font-size: 12px;">
                                     Universal FR self-calibration: measures the reference curve across the entire
-                                    frequency range (10 Hz – 1 MHz for Sine/Direct, 10 Hz – 42 MHz for Diode). Once
+                                    frequency range (10 Hz - 1.4/1.6/2.0 MHz at 84/96/120 MHz for Sine/Direct, 10 Hz - 15 MHz with ETS ON for Sine HS, 10 Hz - 42 MHz for Diode). Once
                                     calibrated, it automatically applies to all sweep ranges and presets.
                                 </p>
                                 <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-                                    <button class="btn btn-primary btn-sm" id="btnFrCalibDiode"
-                                        style="background: rgba(168, 85, 247, 0.2); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.5);">
-                                        Calibrate Diode (PA8, 10 Hz – 42 MHz)
+                                    <button class="btn btn-primary btn-sm" id="btnFrCalibOpen"
+                                        style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5); padding: 8px 14px; font-weight: 600;">
+                                        Calibrate Frequency Response…
                                     </button>
-                                    <button class="btn btn-primary btn-sm" id="btnFrCalibDirect"
-                                        style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
-                                        Calibrate Direct (TP2→TP1, 10 Hz – 1 MHz)
-                                    </button>
-                                    <button class="btn btn-primary btn-sm" id="btnFrCalibDirect470"
-                                        style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
-                                        Calibrate Direct (TP2→TP1 via 470k, 10 Hz – 1 MHz)
-                                    </button>
-                                    <button class="btn btn-primary btn-sm" id="btnFrCalibDirect8"
-                                        style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.5);">
-                                        Calibrate Direct (PB0+PA8 -&gt; GND, 10Hz-1MHz)
-                                    </button>
-                                    <button class="btn btn-primary btn-sm" id="btnFrCalibSine"
-                                        style="background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.5);">
-                                        Calibrate Sine (PB5, 10 Hz – 1 MHz)
-                                    </button>
+                                    <span id="frCalibEtsBadge" class="status-badge"
+                                        style="font-size: 11px; background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); padding: 6px 10px; border-radius: 6px;">
+                                        ETS OFF
+                                    </span>
                                     <span id="frCalibStatus" class="status-badge"
                                         style="font-size: 11px; background: rgba(56, 189, 248, 0.15); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); padding: 6px 12px; border-radius: 6px;">
                                         Diode Zero: <span id="frCalibZeroVal">0</span> | Ref: <span
@@ -2803,6 +3211,581 @@
                     </div>
                 </div>
 
+                <!-- ======================== CALCULATOR ======================== -->
+                <div class="tab-panel" id="panel-calculator">
+                    <div class="card" style="max-width: 950px; margin: 0 auto;">
+
+                        <!-- Scheme chooser -->
+                        <div id="calcChooser">
+                            <div class="config-title"
+                                style="display: flex; align-items: center; gap: 8px; font-size: 16px;">
+                                <span>Calculator</span>
+                            </div>
+                            <p class="text-sm text-muted" style="margin: 0 0 16px 0; font-size: 12px;">
+                                Choose a circuit to calculate. Works offline; no device connection needed.
+                            </p>
+                            <div class="calc-scheme-grid">
+
+                                <button class="calc-scheme-card" data-scheme="rc" type="button">
+                                    <div class="calc-scheme-preview">
+                                        <svg viewBox="0 0 220 90" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <circle cx="10" cy="40" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="13" y1="40" x2="26" y2="40" />
+                                            <rect x="26" y="33" width="24" height="14" rx="2" stroke="#38bdf8" />
+                                            <line x1="50" y1="40" x2="72" y2="40" />
+                                            <line x1="60" y1="40" x2="60" y2="55" />
+                                            <line x1="49" y1="55" x2="71" y2="55" stroke="#38bdf8" />
+                                            <line x1="49" y1="61" x2="71" y2="61" stroke="#38bdf8" />
+                                            <line x1="60" y1="61" x2="60" y2="72" />
+                                            <polygon points="72,30 72,50 88,40" stroke="#38bdf8" />
+                                            <line x1="88" y1="40" x2="102" y2="40" />
+                                            <rect x="102" y="33" width="24" height="14" rx="2" stroke="#38bdf8" />
+                                            <line x1="126" y1="40" x2="150" y2="40" />
+                                            <line x1="137" y1="40" x2="137" y2="55" />
+                                            <line x1="126" y1="55" x2="148" y2="55" stroke="#38bdf8" />
+                                            <line x1="126" y1="61" x2="148" y2="61" stroke="#38bdf8" />
+                                            <line x1="137" y1="61" x2="137" y2="72" />
+                                            <polygon points="150,30 150,50 166,40" stroke="#38bdf8" />
+                                            <line x1="166" y1="40" x2="202" y2="40" />
+                                            <circle cx="205" cy="40" r="3" fill="#f59e0b" stroke="none" />
+                                            <text x="34" y="24" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">R</text>
+                                            <text x="75" y="58" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">C</text>
+                                            <text x="110" y="24" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">R</text>
+                                            <text x="152" y="58" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">C</text>
+                                        </svg>
+                                    </div>
+                                    <div class="calc-scheme-name">RC Filters</div>
+                                    <div class="calc-scheme-desc">Low-pass / high-pass, buffered ladder, order 1–4</div>
+                                </button>
+
+                                <button class="calc-scheme-card" data-scheme="lc" type="button">
+                                    <div class="calc-scheme-preview">
+                                        <svg viewBox="0 0 220 90" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <circle cx="10" cy="38" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="13" y1="38" x2="26" y2="38" />
+                                            <path d="M26 38 q4 -11 8 0 q4 -11 8 0 q4 -11 8 0 q4 -11 8 0"
+                                                stroke="#38bdf8" />
+                                            <line x1="58" y1="38" x2="72" y2="38" />
+                                            <circle cx="72" cy="38" r="2.5" fill="#cbd5e1" stroke="none" />
+                                            <line x1="72" y1="38" x2="72" y2="54" />
+                                            <line x1="61" y1="54" x2="83" y2="54" stroke="#38bdf8" />
+                                            <line x1="61" y1="60" x2="83" y2="60" stroke="#38bdf8" />
+                                            <line x1="72" y1="60" x2="72" y2="74" />
+                                            <line x1="72" y1="38" x2="104" y2="38" />
+                                            <path d="M104 38 q4 -11 8 0 q4 -11 8 0 q4 -11 8 0 q4 -11 8 0"
+                                                stroke="#38bdf8" />
+                                            <line x1="136" y1="38" x2="152" y2="38" />
+                                            <circle cx="152" cy="38" r="2.5" fill="#cbd5e1" stroke="none" />
+                                            <line x1="152" y1="38" x2="152" y2="54" />
+                                            <line x1="141" y1="54" x2="163" y2="54" stroke="#38bdf8" />
+                                            <line x1="141" y1="60" x2="163" y2="60" stroke="#38bdf8" />
+                                            <line x1="152" y1="60" x2="152" y2="74" />
+                                            <line x1="152" y1="38" x2="196" y2="38" />
+                                            <rect x="190" y="46" width="12" height="20" rx="2" stroke="#38bdf8" />
+                                            <line x1="196" y1="38" x2="196" y2="46" />
+                                            <line x1="196" y1="66" x2="196" y2="74" />
+                                            <line x1="26" y1="74" x2="196" y2="74" />
+                                            <text x="35" y="22" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">L1</text>
+                                            <text x="76" y="58" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">C2</text>
+                                            <text x="113" y="22" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">L3</text>
+                                            <text x="156" y="58" fill="#cbd5e1" stroke="none" font-size="10"
+                                                font-family="'JetBrains Mono', monospace">C4</text>
+                                            <text x="203" y="52" fill="#cbd5e1" stroke="none" font-size="9"
+                                                font-family="'JetBrains Mono', monospace">RL</text>
+                                        </svg>
+                                    </div>
+                                    <div class="calc-scheme-name">LC Filters</div>
+                                    <div class="calc-scheme-desc">Low-pass / high-pass ladder, order 2–7, Butterworth / Chebyshev</div>
+                                </button>
+
+                                <button class="calc-scheme-card" data-scheme="divider" type="button">
+                                    <div class="calc-scheme-preview">
+                                        <svg viewBox="0 0 220 120" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <circle cx="100" cy="8" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="100" y1="11" x2="100" y2="18" />
+                                            <rect x="92" y="18" width="16" height="28" rx="2" stroke="#38bdf8" />
+                                            <line x1="100" y1="46" x2="100" y2="66" />
+                                            <line x1="100" y1="54" x2="190" y2="54" />
+                                            <circle cx="190" cy="54" r="3" fill="#f59e0b" stroke="none" />
+                                            <rect x="92" y="66" width="16" height="28" rx="2" stroke="#38bdf8" />
+                                            <line x1="100" y1="94" x2="100" y2="100" />
+                                            <line x1="84" y1="100" x2="116" y2="100" />
+                                            <line x1="90" y1="105" x2="110" y2="105" />
+                                            <line x1="95" y1="110" x2="105" y2="110" />
+                                            <text x="72" y="10" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">Vin</text>
+                                            <text x="114" y="36" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">R1</text>
+                                            <text x="114" y="84" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">R2</text>
+                                            <text x="196" y="42" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">Vout</text>
+                                        </svg>
+                                    </div>
+                                    <div class="calc-scheme-name">Voltage Divider</div>
+                                    <div class="calc-scheme-desc">Output voltage with optional load resistor R_L</div>
+                                </button>
+
+                                <button class="calc-scheme-card" data-scheme="resistors" type="button">
+                                    <div class="calc-scheme-preview">
+                                        <svg viewBox="0 0 220 110" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <line x1="18" y1="28" x2="42" y2="28" />
+                                            <rect x="42" y="20" width="38" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="80" y1="28" x2="110" y2="28" />
+                                            <rect x="110" y="20" width="38" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="148" y1="28" x2="202" y2="28" />
+                                            <circle cx="18" cy="28" r="3" fill="#38bdf8" stroke="none" />
+                                            <circle cx="202" cy="28" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="18" y1="80" x2="36" y2="80" />
+                                            <line x1="36" y1="62" x2="36" y2="98" />
+                                            <line x1="36" y1="62" x2="62" y2="62" />
+                                            <rect x="62" y="54" width="52" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="114" y1="62" x2="164" y2="62" />
+                                            <line x1="36" y1="98" x2="62" y2="98" />
+                                            <rect x="62" y="90" width="52" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="114" y1="98" x2="164" y2="98" />
+                                            <line x1="164" y1="62" x2="164" y2="98" />
+                                            <line x1="164" y1="80" x2="202" y2="80" />
+                                            <circle cx="18" cy="80" r="3" fill="#38bdf8" stroke="none" />
+                                            <circle cx="202" cy="80" r="3" fill="#38bdf8" stroke="none" />
+                                        </svg>
+                                    </div>
+                                    <div class="calc-scheme-name">Resistor Network</div>
+                                    <div class="calc-scheme-desc">Series / parallel value and nearest standard E-series resistor</div>
+                                </button>
+
+                                <button class="calc-scheme-card" data-scheme="rlc" type="button">
+                                    <div class="calc-scheme-preview">
+                                        <svg viewBox="0 0 220 100" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <circle cx="16" cy="32" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="16" y1="32" x2="32" y2="32" />
+                                            <path d="M32 32 q4 -12 8 0 q4 -12 8 0 q4 -12 8 0 q4 -12 8 0"
+                                                stroke="#38bdf8" />
+                                            <line x1="64" y1="32" x2="82" y2="32" />
+                                            <rect x="82" y="24" width="38" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="120" y1="32" x2="140" y2="32" />
+                                            <line x1="140" y1="18" x2="140" y2="46" stroke="#38bdf8" />
+                                            <line x1="148" y1="18" x2="148" y2="46" stroke="#38bdf8" />
+                                            <line x1="148" y1="32" x2="188" y2="32" />
+                                            <line x1="188" y1="32" x2="188" y2="74" />
+                                            <line x1="188" y1="74" x2="16" y2="74" />
+                                            <circle cx="16" cy="74" r="3" fill="#94a3b8" stroke="none" />
+                                            <text x="42" y="15" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">L</text>
+                                            <text x="94" y="16" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">R</text>
+                                            <text x="137" y="12" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">C</text>
+                                        </svg>
+                                    </div>
+                                    <div class="calc-scheme-name">Series RLC Resonance</div>
+                                    <div class="calc-scheme-desc">Resonant frequency, impedance, Q and bandwidth</div>
+                                </button>
+
+                            </div>
+                            <div style="margin-top: 14px; text-align: right;">
+                                <button class="calc-inline-btn" id="btnCalcResetAll" type="button"
+                                    title="Restore default values for all calculators">Reset all calculators</button>
+                            </div>
+                        </div>
+
+                        <!-- Work view -->
+                        <div id="calcWork" style="display: none;">
+                            <div class="calc-work-head">
+                                <button class="btn btn-outline btn-sm" id="btnCalcBack" type="button">Back</button>
+                                <div class="calc-work-title" id="calcWorkTitle">Calculator</div>
+                                <button class="btn btn-outline btn-sm" id="btnCalcCopy" type="button" style="margin-left: auto;" title="Copy current result (and LC part values)">Copy result</button>
+                                <button class="btn btn-outline btn-sm" id="btnCalcReset" type="button" title="Restore default values for this calculator">Reset</button>
+                            </div>
+
+                            <!-- RC filters (order 1-4) -->
+                            <div class="calc-page" data-page="rc" style="display: none;">
+                                <div class="calc-section" style="margin-bottom: 12px;">
+                                    <h4>RC Filter Settings</h4>
+                                    <div class="calc-row">
+                                        <label for="calcRcType">Response</label>
+                                        <select id="calcRcType" style="width: 120px;">
+                                            <option value="lp">Low-pass</option>
+                                            <option value="hp">High-pass</option>
+                                        </select>
+                                        <label for="calcRcOrder" style="min-width: 0;">Order</label>
+                                        <select id="calcRcOrder" style="width: 80px;">
+                                            <option value="1">1</option>
+                                            <option value="2" selected>2</option>
+                                            <option value="3">3</option>
+                                            <option value="4">4</option>
+                                        </select>
+                                        <span style="font-size: 11px; color: #94a3b8;">Cascaded buffered RC stages</span>
+                                        <label for="calcRcSeries" style="min-width: 0; margin-left: auto;">Series</label>
+                                        <select id="calcRcSeries" style="width: 90px;" title="Standard series for the nearest R and C values">
+                                            <option value="off">Ideal</option>
+                                            <option value="E6">E6</option>
+                                            <option value="E12">E12</option>
+                                            <option value="E24" selected>E24</option>
+                                        </select>
+                                    </div>
+                                    <div class="calc-row">
+                                        <label for="calcRcR">R / stage</label>
+                                        <input type="number" id="calcRcR" value="10" step="any" min="0">
+                                        <select id="calcRcRUnit">
+                                            <option value="1">Ω</option>
+                                            <option value="1000" selected>kΩ</option>
+                                            <option value="1000000">MΩ</option>
+                                        </select>
+                                        <label for="calcRcC" style="min-width: 0;">C / stage</label>
+                                        <input type="number" id="calcRcC" value="10" step="any" min="0" style="width: 90px;">
+                                        <select id="calcRcCUnit">
+                                            <option value="1e-12">pF</option>
+                                            <option value="1e-9" selected>nF</option>
+                                            <option value="1e-6">µF</option>
+                                            <option value="1e-3">mF</option>
+                                        </select>
+                                    </div>
+                                    <div class="calc-row">
+                                        <label for="calcRcF">f<sub>c</sub> (total)</label>
+                                        <input type="number" id="calcRcF" placeholder="auto" step="any" min="0" style="width: 100px;">
+                                        <select id="calcRcFUnit">
+                                            <option value="1">Hz</option>
+                                            <option value="1000" selected>kHz</option>
+                                            <option value="1000000">MHz</option>
+                                        </select>
+                                        <button class="btn btn-outline btn-sm" id="btnRcSolveF" type="button">Solve f<sub>c</sub></button>
+                                        <button class="btn btn-outline btn-sm" id="btnRcSolveR" type="button">Solve R</button>
+                                        <button class="btn btn-outline btn-sm" id="btnRcSolveC" type="button">Solve C</button>
+                                    </div>
+                                    <div class="calc-out" id="calcRcOut"></div>
+                                    <div style="font-size: 11px; color: #64748b; margin-top: 6px;">
+                                        Each section is buffered, so sections do not load each other. Per-stage f<sub>1</sub> = 1 / (2π·R·C);
+                                        total f<sub>c</sub> = f<sub>1</sub> · √(2<sup>1/n</sup> − 1). Solve C / Solve R uses the typed total f<sub>c</sub>.
+                                    </div>
+                                </div>
+                                <div class="calc-schematic">
+                                    <div id="calcRcSchematic"></div>
+                                    <div class="calc-schematic-caption">Selected topology (triangle = ×1 buffer); every RC section uses the same R and C</div>
+                                </div>
+                                <div class="calc-graph-wrap">
+                                    <canvas id="calcRcGraph"></canvas>
+                                    <div class="calc-graph-caption">Total magnitude response: gain (dB) vs frequency (log scale); orange dot = overall f_c (−3 dB)</div>
+                                </div>
+                            </div>
+
+                            <!-- LC filters (order 2-7) -->
+                            <div class="calc-page" data-page="lc" style="display: none;">
+                                <div class="calc-section" style="margin-bottom: 12px;">
+                                    <h4>LC Ladder Filter Settings</h4>
+                                    <div class="calc-row">
+                                        <label for="calcLcType">Response</label>
+                                        <select id="calcLcType" style="width: 120px;">
+                                            <option value="lp">Low-pass</option>
+                                            <option value="hp">High-pass</option>
+                                        </select>
+                                        <label for="calcLcOrder" style="min-width: 0;">Order</label>
+                                        <select id="calcLcOrder" style="width: 80px;">
+                                            <option value="2">2</option>
+                                            <option value="3" selected>3</option>
+                                            <option value="4">4</option>
+                                            <option value="5">5</option>
+                                            <option value="6">6</option>
+                                            <option value="7">7</option>
+                                        </select>
+                                        <label for="calcLcProto" style="min-width: 0;">Prototype</label>
+                                        <select id="calcLcProto" style="width: 170px;">
+                                            <option value="butter">Butterworth</option>
+                                            <option value="cheb01">Chebyshev 0.1 dB</option>
+                                            <option value="cheb05">Chebyshev 0.5 dB</option>
+                                            <option value="cheb1">Chebyshev 1 dB</option>
+                                            <option value="cheb3">Chebyshev 3 dB</option>
+                                        </select>
+                                    </div>
+                                    <div class="calc-row">
+                                        <label for="calcLcFc">Cutoff f<sub>c</sub></label>
+                                        <input type="number" id="calcLcFc" value="100" step="any" min="0">
+                                        <select id="calcLcFcUnit">
+                                            <option value="1">Hz</option>
+                                            <option value="1000" selected>kHz</option>
+                                            <option value="1000000">MHz</option>
+                                        </select>
+                                        <label for="calcLcR" style="min-width: 0;">System R</label>
+                                        <input type="number" id="calcLcR" value="50" step="any" min="0" style="width: 90px;">
+                                        <select id="calcLcRUnit">
+                                            <option value="1" selected>Ω</option>
+                                            <option value="1000">kΩ</option>
+                                        </select>
+                                        <label for="calcLcSeries" style="min-width: 0;">Values</label>
+                                        <select id="calcLcSeries" style="width: 90px;" title="Snap computed L and C to the nearest standard series value">
+                                            <option value="ideal" selected>Ideal</option>
+                                            <option value="E6">E6</option>
+                                            <option value="E12">E12</option>
+                                            <option value="E24">E24</option>
+                                        </select>
+                                    </div>
+                                    <div class="calc-out" id="calcLcOut"></div>
+                                    <div style="font-size: 11px; color: #64748b; margin-top: 6px;">
+                                        Doubly terminated ladder: R<sub>s</sub> = System R; element values come from normalized g-values:
+                                        L = g·R<sub>s</sub> / (2π·f<sub>c</sub>), C = g / (2π·f<sub>c</sub>·R<sub>s</sub>).
+                                        For even-order Chebyshev the load R<sub>L</sub> differs from R<sub>s</sub> to keep equal ripple.
+                                    </div>
+                                </div>
+                                <div class="calc-schematic">
+                                    <div id="calcLcSchematic"></div>
+                                    <div class="calc-schematic-caption">Ladder topology: series elements on the top rail, shunt elements to ground, source R_s on the left, load R_L on the right</div>
+                                </div>
+                                <div class="calc-comp-list" id="calcLcComps"></div>
+                                <div class="calc-graph-wrap">
+                                    <canvas id="calcLcGraph"></canvas>
+                                    <div class="calc-graph-caption">Magnitude response |S21|: gain (dB) vs frequency (log scale), passband = 0 dB; orange dot = response at f_c</div>
+                                </div>
+                            </div>
+
+                            <!-- Voltage divider -->
+                            <div class="calc-page" data-page="divider" style="display: none;">
+                                <div class="calc-layout">
+                                    <div class="calc-schematic">
+                                        <svg viewBox="0 0 220 120" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <circle cx="100" cy="8" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="100" y1="11" x2="100" y2="18" />
+                                            <rect x="92" y="18" width="16" height="28" rx="2" stroke="#38bdf8" />
+                                            <line x1="100" y1="46" x2="100" y2="66" />
+                                            <line x1="100" y1="54" x2="190" y2="54" />
+                                            <circle cx="190" cy="54" r="3" fill="#f59e0b" stroke="none" />
+                                            <rect x="92" y="66" width="16" height="28" rx="2" stroke="#38bdf8" />
+                                            <line x1="100" y1="94" x2="100" y2="100" />
+                                            <line x1="84" y1="100" x2="116" y2="100" />
+                                            <line x1="90" y1="105" x2="110" y2="105" />
+                                            <line x1="95" y1="110" x2="105" y2="110" />
+                                            <text x="72" y="10" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">Vin</text>
+                                            <text x="114" y="36" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">R1</text>
+                                            <text x="114" y="84" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">R2</text>
+                                            <text x="196" y="42" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">Vout</text>
+                                        </svg>
+                                        <div class="calc-schematic-caption">V<sub>out</sub> = V<sub>in</sub> · R2 / (R1 + R2), with load R2 ∥ R<sub>L</sub></div>
+                                    </div>
+                                    <div class="calc-section" style="margin-bottom: 0;">
+                                        <h4>Voltage Divider (with optional load)</h4>
+                                        <div class="calc-row">
+                                            <label for="calcVdVin">V<sub>in</sub></label>
+                                            <input type="number" id="calcVdVin" value="5" step="any" min="0">
+                                            <select id="calcVdVinUnit">
+                                                <option value="1" selected>V</option>
+                                                <option value="0.001">mV</option>
+                                            </select>
+                                            <label for="calcVdRL" style="min-width: 0;">R<sub>L</sub></label>
+                                            <input type="number" id="calcVdRL" placeholder="none" step="any" min="0" style="width: 90px;">
+                                            <select id="calcVdRLUnit">
+                                                <option value="1">Ω</option>
+                                                <option value="1000" selected>kΩ</option>
+                                                <option value="1000000">MΩ</option>
+                                            </select>
+                                        </div>
+                                        <div class="calc-row">
+                                            <label for="calcVdR1">R1 (top)</label>
+                                            <input type="number" id="calcVdR1" value="10" step="any" min="0">
+                                            <select id="calcVdR1Unit">
+                                                <option value="1">Ω</option>
+                                                <option value="1000" selected>kΩ</option>
+                                                <option value="1000000">MΩ</option>
+                                            </select>
+                                            <label for="calcVdR2" style="min-width: 0;">R2 (bottom)</label>
+                                            <input type="number" id="calcVdR2" value="10" step="any" min="0" style="width: 90px;">
+                                            <select id="calcVdR2Unit">
+                                                <option value="1">Ω</option>
+                                                <option value="1000" selected>kΩ</option>
+                                                <option value="1000000">MΩ</option>
+                                            </select>
+                                            <button class="btn btn-outline btn-sm" id="btnVdSwapR" type="button" title="Swap R1 and R2">Swap R1/R2</button>
+                                        </div>
+                                        <div class="calc-row">
+                                            <label for="calcVdTarget">Target V<sub>out</sub></label>
+                                            <input type="number" id="calcVdTarget" placeholder="target" step="any" min="0" style="width: 100px;">
+                                            <select id="calcVdTargetUnit" aria-label="Target Vout unit">
+                                                <option value="1" selected>V</option>
+                                                <option value="0.001">mV</option>
+                                            </select>
+                                            <button class="btn btn-outline btn-sm" id="btnVdSolveR1" type="button">Solve R1</button>
+                                            <button class="btn btn-outline btn-sm" id="btnVdSolveR2" type="button">Solve R2</button>
+                                        </div>
+                                        <div class="calc-note" style="margin: -2px 0 0 0;">
+                                            Solve R1 / R2 picks the resistor for the typed target V<sub>out</sub> (load R<sub>L</sub> included).</div>
+                                        <div class="calc-out" id="calcVdOut"></div>
+                                    </div>
+                                </div>
+                                <div class="calc-graph-wrap">
+                                    <canvas id="calcVdGraph"></canvas>
+                                    <div class="calc-graph-caption">Output voltage vs R2 (log scale, R2 centered); orange dot = current value</div>
+                                </div>
+                            </div>
+
+                            <!-- Resistors -->
+                            <div class="calc-page" data-page="resistors" style="display: none;">
+                                <div class="calc-layout">
+                                    <div class="calc-schematic">
+                                        <svg viewBox="0 0 220 110" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <line x1="18" y1="28" x2="42" y2="28" />
+                                            <rect x="42" y="20" width="38" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="80" y1="28" x2="110" y2="28" />
+                                            <rect x="110" y="20" width="38" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="148" y1="28" x2="202" y2="28" />
+                                            <circle cx="18" cy="28" r="3" fill="#38bdf8" stroke="none" />
+                                            <circle cx="202" cy="28" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="18" y1="80" x2="36" y2="80" />
+                                            <line x1="36" y1="62" x2="36" y2="98" />
+                                            <line x1="36" y1="62" x2="62" y2="62" />
+                                            <rect x="62" y="54" width="52" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="114" y1="62" x2="164" y2="62" />
+                                            <line x1="36" y1="98" x2="62" y2="98" />
+                                            <rect x="62" y="90" width="52" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="114" y1="98" x2="164" y2="98" />
+                                            <line x1="164" y1="62" x2="164" y2="98" />
+                                            <line x1="164" y1="80" x2="202" y2="80" />
+                                            <circle cx="18" cy="80" r="3" fill="#38bdf8" stroke="none" />
+                                            <circle cx="202" cy="80" r="3" fill="#38bdf8" stroke="none" />
+                                        </svg>
+                                        <div class="calc-schematic-caption">Top: series connection · Bottom: parallel connection</div>
+                                    </div>
+                                    <div class="calc-section" style="margin-bottom: 0;">
+                                        <h4>Resistor Network</h4>
+                                        <div class="calc-row">
+                                            <label for="calcResList">Resistors</label>
+                                            <input type="text" id="calcResList" class="calc-wide" value="10k, 4k7, 2.2k" placeholder="10k, 4k7, 330">
+                                        </div>
+                                        <div style="font-size: 11px; color: #64748b; margin: -2px 0 8px 0;">
+                                            Separate with commas or spaces. Supports 4k7 / 1M2 notation, 4,7k decimal comma and k / M / m suffixes.
+                                        </div>
+                                        <div class="calc-row">
+                                            <label for="calcE24Target">Target value</label>
+                                            <input type="number" id="calcE24Target" value="12.4" step="any" min="0">
+                                            <select id="calcE24Unit">
+                                                <option value="1">Ω</option>
+                                                <option value="1000" selected>kΩ</option>
+                                                <option value="1000000">MΩ</option>
+                                            </select>
+                                            <span style="font-size: 12px; color: #94a3b8;">Nearest</span>
+                                            <select id="calcResSeries" style="width: 80px;" title="Standard resistor series">
+                                                <option value="E6">E6</option>
+                                                <option value="E12">E12</option>
+                                                <option value="E24" selected>E24</option>
+                                                <option value="E48">E48</option>
+                                                <option value="E96">E96</option>
+                                            </select>
+                                            <span style="font-size: 12px; color: #94a3b8;">value</span>
+                                        </div>
+                                        <div class="calc-out" id="calcResOut"></div>
+                                    </div>
+                                </div>
+                                <div class="calc-graph-wrap">
+                                    <canvas id="calcResGraph"></canvas>
+                                    <div class="calc-graph-caption">Series, parallel and nearest E-series values (log bar scale)</div>
+                                </div>
+                            </div>
+
+                            <!-- Series RLC -->
+                            <div class="calc-page" data-page="rlc" style="display: none;">
+                                <div class="calc-layout">
+                                    <div class="calc-schematic">
+                                        <svg viewBox="0 0 220 100" fill="none" stroke="#94a3b8" stroke-width="1.8"
+                                            stroke-linecap="round" stroke-linejoin="round">
+                                            <circle cx="16" cy="32" r="3" fill="#38bdf8" stroke="none" />
+                                            <line x1="16" y1="32" x2="32" y2="32" />
+                                            <path d="M32 32 q4 -12 8 0 q4 -12 8 0 q4 -12 8 0 q4 -12 8 0"
+                                                stroke="#38bdf8" />
+                                            <line x1="64" y1="32" x2="82" y2="32" />
+                                            <rect x="82" y="24" width="38" height="16" rx="2" stroke="#38bdf8" />
+                                            <line x1="120" y1="32" x2="140" y2="32" />
+                                            <line x1="140" y1="18" x2="140" y2="46" stroke="#38bdf8" />
+                                            <line x1="148" y1="18" x2="148" y2="46" stroke="#38bdf8" />
+                                            <line x1="148" y1="32" x2="188" y2="32" />
+                                            <line x1="188" y1="32" x2="188" y2="74" />
+                                            <line x1="188" y1="74" x2="16" y2="74" />
+                                            <circle cx="16" cy="74" r="3" fill="#94a3b8" stroke="none" />
+                                            <text x="42" y="15" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">L</text>
+                                            <text x="94" y="16" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">R</text>
+                                            <text x="137" y="12" fill="#cbd5e1" stroke="none" font-size="11"
+                                                font-family="'JetBrains Mono', monospace">C</text>
+                                        </svg>
+                                        <div class="calc-schematic-caption">Series RLC: f<sub>0</sub> = 1 / (2π√(L·C)), at resonance Z = R</div>
+                                    </div>
+                                    <div class="calc-section" style="margin-bottom: 0;">
+                                        <h4>Series RLC Resonance</h4>
+                                        <div class="calc-row">
+                                            <label for="calcRlcL">L</label>
+                                            <input type="number" id="calcRlcL" value="100" step="any" min="0">
+                                            <select id="calcRlcLUnit">
+                                                <option value="1e-6" selected>µH</option>
+                                                <option value="1e-3">mH</option>
+                                                <option value="1">H</option>
+                                            </select>
+                                            <label for="calcRlcC" style="min-width: 0;">C</label>
+                                            <input type="number" id="calcRlcC" value="100" step="any" min="0" style="width: 90px;">
+                                            <select id="calcRlcCUnit">
+                                                <option value="1e-12">pF</option>
+                                                <option value="1e-9" selected>nF</option>
+                                                <option value="1e-6">µF</option>
+                                                <option value="1e-3">mF</option>
+                                            </select>
+                                        </div>
+                                        <div class="calc-row">
+                                            <label for="calcRlcR">R (series)</label>
+                                            <input type="number" id="calcRlcR" value="10" step="any" min="0">
+                                            <select id="calcRlcRUnit">
+                                                <option value="1" selected>Ω</option>
+                                                <option value="1000">kΩ</option>
+                                            </select>
+                                            <label for="calcRlcSeries" style="min-width: 0;">Values</label>
+                                            <select id="calcRlcSeries" style="width: 90px;" title="Standard series for the nearest L and C values">
+                                                <option value="off">Ideal</option>
+                                                <option value="E6">E6</option>
+                                                <option value="E12">E12</option>
+                                                <option value="E24" selected>E24</option>
+                                            </select>
+                                        </div>
+                                        <div class="calc-row">
+                                            <label for="calcRlcF0">Target f<sub>0</sub></label>
+                                            <input type="number" id="calcRlcF0" placeholder="target" step="any" min="0">
+                                            <select id="calcRlcF0Unit" aria-label="Target f0 unit">
+                                                <option value="1">Hz</option>
+                                                <option value="1000" selected>kHz</option>
+                                                <option value="1000000">MHz</option>
+                                            </select>
+                                            <button class="btn btn-outline btn-sm" id="btnRlcSolveL" type="button">Solve L</button>
+                                            <button class="btn btn-outline btn-sm" id="btnRlcSolveC" type="button">Solve C</button>
+                                        </div>
+                                        <div class="calc-out" id="calcRlcOut"></div>
+                                        <div style="font-size: 11px; color: #64748b; margin-top: 6px;">
+                                            Z<sub>0</sub> = √(L/C) · Q = Z<sub>0</sub> / R · BW = f<sub>0</sub> / Q
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="calc-graph-wrap">
+                                    <canvas id="calcRlcGraph"></canvas>
+                                    <div class="calc-graph-caption">Series RLC impedance magnitude |Z| vs frequency (log-log); orange dot = resonance</div>
+                                </div>
+                            </div>
+
+                        </div>
+
+                    </div>
+                </div>
+
                 <!-- ======================== SETTINGS ======================== -->
                 <div class="tab-panel" id="panel-settings">
                     <div class="card" style="max-width: 560px; margin: 0 auto; padding: 40px 32px; text-align: center;">
@@ -2817,13 +3800,30 @@
                         </div>
 
                         <div style="font-size: 18px; font-weight: 600; color: var(--text-primary); margin-bottom: 8px;">
-                            MicroTester v1.7
+                            MicroTester v1.8
                         </div>
 
                         <div style="font-size: 14px; color: var(--text-secondary); margin-bottom: 24px;">
                             MicroTester by Eternal-Entropia
                         </div>
                         <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border-color); display: flex; flex-direction: column; align-items: flex-start; gap: 10px;">
+                          <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Language</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label for="cfgLanguage">Site Language</label>
+                                    <select id="cfgLanguage" data-i18n-ignore style="width: 210px; font-size: 13px;"
+                                    title="Translate the interface using the built-in local translations">
+                                    <option value="en">English</option>
+                                    <option value="es">Español</option>
+                                    <option value="zh-CN">中文</option>
+                                    <option value="ru">Русский</option>
+                                    <option value="fr">Français</option>
+                                    <option value="hi">हिन्दी</option>
+                                    <option value="de">Deutsch</option>
+                                    </select>
+                                    <div class="text-xs text-muted" id="langHint" style="margin-top: 4px;">
+                                    Translations are built into the app and work offline.
+                                    </div>
+                                    </div>
                           <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Oscilloscope</div>
                           <div class="config-field" style="text-align: left;">
                                     <label>Oscilloscope AC Chunk (samples/frame)</label>
@@ -2834,7 +3834,21 @@
                                     <option value="512">512 samples</option>
                                     <option value="1024">1024 samples</option>
                                     <option value="1600" selected>1600 samples (default)</option>
+                                    <option value="2048">2048 samples (1024 buckets)</option>
+                                    <option value="4096">4096 samples (2048 buckets, for 2048-pt FFT)</option>
                                     </select>
+                                    </div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Experimental Acquisition Modes (Auto HF, Aliasing, Undersample)</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgOscExperimental">
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    <div class="text-xs text-muted" style="margin-top: 4px;">Real-time and ETS are always available. Turn ON to unlock the experimental oscilloscope modes.</div>
                                     </div>
                           <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Component Tester</div>
                           <div class="config-field" style="text-align: left;">
@@ -2852,6 +3866,18 @@
                                     <input type="number" id="cfgLcFrPoints" min="20" max="5000" step="1" value="400"
                                     style="width: 140px; font-size: 13px;"
                                     title="Number of log-spaced points in the LC-via-FR sweep (200 Hz - 1.2 MHz). More points = smoother dip / better f0, slower measurement">
+                                    </div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>Inductance Detect Drop (dB)</label>
+                                    <select id="cfgLIndDropDb" style="width: 140px; font-size: 13px;"
+                                    title="Inductance is detected on the FR magnitude when |H| drops by this many dB from the first sweep point (short stays flat near 0 dB)">
+                                    <option value="0.1">0.1 dB</option>
+                                    <option value="0.3">0.3 dB</option>
+                                    <option value="0.5" selected>0.5 dB</option>
+                                    <option value="1">1 dB</option>
+                                    <option value="1.5">1.5 dB</option>
+                                    <option value="3">3 dB</option>
+                                    </select>
                                     </div>
                           <div class="config-field" style="text-align: left;">
                                     <label>Xc Calculation Frequency (Hz)</label>
@@ -2882,6 +3908,20 @@
                                     </span>
                                     </label>
                                     </div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>ETS HF (Direct Frequency Response, LC &amp; Inductor, ≤15 MHz)</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgFrEts">
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    <div class="text-xs text-muted" style="margin-top: 4px;">
+                                    Recalibrate the frequency response before use.
+                                    </div>
+                                    </div>
                           <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Signal Generator</div>
                           <div class="config-field" style="text-align: left;">
                                     <label>Show 3.3V HIGH / 0V LOW Labels (PWM &amp; Signal Generator)</label>
@@ -2909,6 +3949,35 @@
                                     A double click on a menu entry splits the page: the function that was
                                     selected before stays on top, the clicked one opens below it.
                                     </div>
+                                    </div>
+                          <div class="config-title" style="margin: 16px 0 2px; color: #f59e0b;">Overclock (Experimental)</div>
+                          <div class="config-field" style="text-align: left;">
+                                    <label>OC clock level</label>
+                                    <select id="cfgOcLevel" class="form-control" style="width: 210px; font-size: 13px;" disabled>
+                                        <option value="0">96 MHz</option>
+                                        <option value="1">120 MHz (experimental)</option>
+                                    </select>
+                                    <label style="margin-top: 10px;">Overclock</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgOc96">
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    <div id="ocAutoField" style="display: none; margin-top: 10px;">
+                                    <label>Auto-start OC at power-on</label>
+                                    <label class="st-toggle">
+                                    <input type="checkbox" id="cfgOcAuto" disabled>
+                                    <span class="st-track">
+                                    <span class="st-label st-on">ON</span>
+                                    <span class="st-label st-off">OFF</span>
+                                    <span class="st-thumb"></span>
+                                    </span>
+                                    </label>
+                                    </div>
+                                    <div class="text-xs text-muted" id="lblOcStatus" style="margin-top: 4px;">Not connected</div>
                                     </div>
                           <div class="config-title" style="margin: 16px 0 2px; color: #38bdf8;">Debug</div>
                           <div class="config-field" style="text-align: left;">
@@ -2989,85 +4058,166 @@
                     </div>
                 </div>
 
-                <!-- FR Auto-Calibration Wizard Modal -->
+                <!-- FR Calibration Modal: menu (what / channels / accuracy) -> wizard -> result -->
                 <div class="modal-overlay" id="modalFrCalib">
                     <div class="modal"
-                        style="width: 520px; background: #0f172a; border: 1px solid #1e293b; color: #f8fafc;">
+                        style="width: 700px; max-width: 94vw; background: #0f172a; border: 1px solid #1e293b; color: #f8fafc;">
                         <div class="modal-header" style="border-bottom: 1px solid #1e293b;">
                             <h3 style="margin: 0; color: #38bdf8; font-size: 16px; display: flex; align-items: center; gap: 8px;"
                                 id="frModalTitle">
-                                FR Auto-Calibration
+                                Frequency Response Calibration
                             </h3>
                             <button class="modal-close" id="btnFrModalClose" style="color: #94a3b8;">&times;</button>
                         </div>
                         <div class="modal-body" style="padding: 12px 0;">
-                            <div id="frModalStepDesc"
-                                style="font-size: 13px; color: #cbd5e1; line-height: 1.6; margin-bottom: 16px;">
-                            </div>
-                            <div id="frModalTargetRow"
-                                style="display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;">
-                                <span style="font-size: 12px; color: #94a3b8;">Calibration target:</span>
-                                <select class="form-control" id="frCalibTarget" style="width: 180px; font-size: 12px;">
-                                    <option value="both" selected>Gain & Phase (Both)</option>
-                                    <option value="gain">Gain Only (АЧХ)</option>
-                                    <option value="phase">Phase Only (ФЧХ)</option>
-                                </select>
-                            </div>
-                            <div id="frModalPointsRow"
-                                style="display: flex; align-items: center; gap: 8px; margin-bottom: 16px; flex-wrap: wrap;">
-                                <span style="font-size: 12px; color: #94a3b8;">Calibration points:</span>
-                                <select class="form-control" id="frCalibPointsDiode" title="Calibration points"
-                                    style="width: 100px; font-size: 12px;" data-mode="diode">
-                                    <option value="128">128 pts</option>
-                                    <option value="256">256 pts</option>
-                                    <option value="512">512 pts</option>
-                                    <option value="1024" selected>1024 pts</option>
-                                </select>
-                                <select class="form-control" id="frCalibPointsDirect" title="Calibration points"
-                                    style="width: 100px; font-size: 12px;" data-mode="direct">
-                                    <option value="128">128 pts</option>
-                                    <option value="256">256 pts</option>
-                                    <option value="512">512 pts</option>
-                                    <option value="1024" selected>1024 pts</option>
-                                </select>
-                                <select class="form-control" id="frCalibPointsSine" title="Calibration points"
-                                    style="width: 100px; font-size: 12px;" data-mode="sine">
-                                    <option value="128">128 pts</option>
-                                    <option value="256">256 pts</option>
-                                    <option value="512">512 pts</option>
-                                    <option value="1024" selected>1024 pts</option>
-                                </select>
-                                <span style="font-size: 12px; color: #94a3b8; margin-left: 8px;">Oversampling:</span>
-                                <select class="form-control" id="frCalibOversample" title="Oversampling"
-                                    style="width: 130px; font-size: 12px;">
-                                    <option value="0">0 (Off / 1x)</option>
-                                    <option value="2">2x</option>
-                                    <option value="4">4x</option>
-                                    <option value="8">8x</option>
-                                    <option value="16" selected>16x (Default)</option>
-                                    <option value="32">32x</option>
-                                    <option value="64">64x</option>
-                                    <option value="128">128x (Max)</option>
-                                </select>
-                            </div>
-                            <div id="frModalProgressContainer" style="display: none; margin-bottom: 16px;">
-                                <div style="font-size: 12px; color: #38bdf8; margin-bottom: 6px; font-family: 'JetBrains Mono', monospace;"
-                                    id="frModalStatusText">Measuring reference sweep...</div>
-                                <div
-                                    style="background: rgba(255,255,255,0.1); border-radius: 4px; height: 8px; overflow: hidden;">
-                                    <div id="frModalProgressBar"
-                                        style="width: 0%; height: 100%; background: #38bdf8; transition: width 0.1s linear;">
+                            <!-- Setup menu -->
+                            <div id="frCalMenuPane">
+                                <div id="frCalEtsBar" class="fr-cal-ets-bar">
+                                    <div>
+                                        <div style="font-size: 12px; color: #94a3b8; margin-bottom: 3px;">Current ETS HF state</div>
+                                        <div style="font-size: 13px; font-weight: 600; color: #f8fafc;">
+                                            ETS:
+                                            <span id="frCalEtsState" style="color: #fbbf24;">OFF</span>
+                                            <span style="color: #64748b; font-weight: 400;"> · profile</span>
+                                            <span id="frCalProfileText" style="color: #cbd5e1; font-family: 'JetBrains Mono', monospace; font-size: 12px;">—</span>
+                                        </div>
+                                        <div id="frCalRangeText" style="font-size: 11px; color: #94a3b8; margin-top: 3px;"></div>
+                                    </div>
+                                    <label class="st-toggle" title="Toggle ETS HF (same setting as Settings → Frequency Response)">
+                                        <input type="checkbox" id="chkFrCalEts">
+                                        <span class="st-track">
+                                            <span class="st-label st-on">ON</span>
+                                            <span class="st-label st-off">OFF</span>
+                                            <span class="st-thumb"></span>
+                                        </span>
+                                    </label>
+                                </div>
+
+                                <div class="fr-cal-sec">
+                                    <div class="fr-cal-sec-title">1 · What to calibrate</div>
+                                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                        <label class="fr-cal-pill" data-cal-target="both">
+                                            <input type="radio" name="frCalTarget" value="both" checked>
+                                            <span>Gain &amp; Phase (Bode)</span>
+                                        </label>
+                                        <label class="fr-cal-pill" data-cal-target="gain">
+                                            <input type="radio" name="frCalTarget" value="gain">
+                                            <span>Gain only (АЧХ)</span>
+                                        </label>
+                                        <label class="fr-cal-pill" data-cal-target="phase">
+                                            <input type="radio" name="frCalTarget" value="phase">
+                                            <span>Phase only (ФЧХ)</span>
+                                        </label>
                                     </div>
                                 </div>
+
+                                <div class="fr-cal-sec">
+                                    <div class="fr-cal-sec-title">2 · Mode &amp; channels</div>
+                                    <div id="frCalModeGrid" class="fr-cal-mode-grid">
+                                        <label class="fr-cal-card" data-cal-mode="direct">
+                                            <input type="radio" name="frCalMode" value="direct" checked>
+                                            <div>
+                                                <div class="fr-cal-card-title">Direct <span class="fr-cal-card-range" data-cal-range="direct"></span></div>
+                                                <div class="fr-cal-card-sub">CH: TP2 (PA6, meander) → TP1 (PA7, Goertzel) · 680Ω return</div>
+                                            </div>
+                                        </label>
+                                        <label class="fr-cal-card" data-cal-mode="direct470">
+                                            <input type="radio" name="frCalMode" value="direct470">
+                                            <div>
+                                                <div class="fr-cal-card-title">Direct · 470k <span class="fr-cal-card-range" data-cal-range="direct470"></span></div>
+                                                <div class="fr-cal-card-sub">CH: TP2 (PA6, meander) → TP1 (PA7, Goertzel) · RH 470k return</div>
+                                            </div>
+                                        </label>
+                                        <label class="fr-cal-card" data-cal-mode="direct8">
+                                            <input type="radio" name="frCalMode" value="direct8">
+                                            <div>
+                                                <div class="fr-cal-card-title">Direct8 <span class="fr-cal-card-range" data-cal-range="direct8"></span></div>
+                                                <div class="fr-cal-card-sub">CH: PA8 (meander) → PB0 (ADC Goertzel) · DUT to GND</div>
+                                            </div>
+                                        </label>
+                                        <label class="fr-cal-card" data-cal-mode="sine">
+                                            <input type="radio" name="frCalMode" value="sine">
+                                            <div>
+                                                <div class="fr-cal-card-title">Sine <span class="fr-cal-card-range" data-cal-range="sine"></span></div>
+                                                <div class="fr-cal-card-sub">CH: PB5 (Σ-Δ DAC) → PB0 (ADC Goertzel)</div>
+                                            </div>
+                                        </label>
+                                        <label class="fr-cal-card" data-cal-mode="sinehs">
+                                            <input type="radio" name="frCalMode" value="sinehs">
+                                            <div>
+                                                <div class="fr-cal-card-title">Sine HS <span class="fr-cal-card-range" data-cal-range="sinehs"></span></div>
+                                                <div class="fr-cal-card-sub">CH: PB5 (Σ-Δ DAC) → PB0 (ADC Goertzel, aliased above realtime)</div>
+                                            </div>
+                                        </label>
+                                        <label class="fr-cal-card" data-cal-mode="diode">
+                                            <input type="radio" name="frCalMode" value="diode">
+                                            <div>
+                                                <div class="fr-cal-card-title">Diode <span class="fr-cal-card-range" data-cal-range="diode"></span></div>
+                                                <div class="fr-cal-card-sub">CH: PA8 (meander) → diode detector → PB0 · two-step: zero + reference</div>
+                                            </div>
+                                        </label>
+                                    </div>
+                                </div>
+
+                                <div class="fr-cal-sec">
+                                    <div class="fr-cal-sec-title">3 · Accuracy</div>
+                                    <div style="display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-end;">
+                                        <div class="config-field" style="margin: 0; min-width: 150px;">
+                                            <label style="font-size: 11px;">Calibration points</label>
+                                            <select class="form-control" id="frCalibPoints" title="Number of reference points"
+                                                style="width: 150px; font-size: 12px;">
+                                                <option value="128">128 pts · fastest</option>
+                                                <option value="256">256 pts</option>
+                                                <option value="512">512 pts</option>
+                                                <option value="1024" selected>1024 pts · default</option>
+                                                <option value="2048">2048 pts · finest</option>
+                                            </select>
+                                        </div>
+                                        <div class="config-field" style="margin: 0; min-width: 150px;">
+                                            <label style="font-size: 11px;">Oversampling</label>
+                                            <select class="form-control" id="frCalibOversample" title="Averaging per calibration point"
+                                                style="width: 150px; font-size: 12px;">
+                                                <option value="0">0 (Off / 1x)</option>
+                                                <option value="2">2x</option>
+                                                <option value="4">4x</option>
+                                                <option value="8">8x</option>
+                                                <option value="16" selected>16x · default</option>
+                                                <option value="32">32x</option>
+                                                <option value="64">64x</option>
+                                                <option value="128">128x · max</option>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <div id="frCalAccuracyHint" class="text-xs text-muted" style="margin-top: 8px; line-height: 1.5;"></div>
+                                </div>
+
+                                <div id="frCalMenuHint" class="fr-cal-hint"></div>
                             </div>
-                            <div id="frModalResults"
-                                style="display: none; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; padding: 14px; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.6; margin-bottom: 16px;">
+
+                            <!-- Progress / wizard / result pane -->
+                            <div id="frCalProgressPane" style="display: none;">
+                                <div id="frModalStepDesc"
+                                    style="font-size: 13px; color: #cbd5e1; line-height: 1.6; margin-bottom: 16px;">
+                                </div>
+                                <div id="frModalProgressContainer" style="display: none; margin-bottom: 16px;">
+                                    <div style="font-size: 12px; color: #38bdf8; margin-bottom: 6px; font-family: 'JetBrains Mono', monospace;"
+                                        id="frModalStatusText">Measuring reference sweep...</div>
+                                    <div
+                                        style="background: rgba(255,255,255,0.1); border-radius: 4px; height: 8px; overflow: hidden;">
+                                        <div id="frModalProgressBar"
+                                            style="width: 0%; height: 100%; background: #38bdf8; transition: width 0.1s linear;">
+                                        </div>
+                                    </div>
+                                </div>
+                                <div id="frModalResults"
+                                    style="display: none; background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; padding: 14px; font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.6; margin-bottom: 16px;">
+                                </div>
                             </div>
                         </div>
                         <div class="modal-footer"
                             style="display: flex; justify-content: flex-end; gap: 12px; padding-top: 12px; border-top: 1px solid #1e293b;">
                             <button class="btn btn-outline btn-sm" id="btnFrModalCancel">Cancel</button>
-                            <button class="btn btn-success btn-sm" id="btnFrModalNext">Continue ▶</button>
+                            <button class="btn btn-success btn-sm" id="btnFrModalNext">Start calibration ▶</button>
                         </div>
                     </div>
                 </div>
@@ -3165,21 +4315,23 @@
         </div><!-- /main-content -->
     </div><!-- /main-container -->
 
-    <script src="js/app.js?v=8"></script>
-    <script src="js/usb_protocol.js?v=10"></script>
+    <script src="js/app.js?v=10"></script>
+    <script src="js/i18n.js?v=1"></script>
+    <script src="js/usb_protocol.js?v=28"></script>
 <script src="js/dsp.js?v=1"></script>
     <script src="js/calibration.js?v=8"></script>
     <script src="js/multimeter.js?v=27"></script>
-    <script src="js/oscilloscope.js?v=21"></script>
-<script src="js/spectrum.js?v=8"></script>
-    <script src="js/pwm_generator.js?v=5"></script>
-    <script src="js/signal_generator.js?v=8"></script>
-    <script src="js/comp_tester.js?v=23"></script>
+    <script src="js/oscilloscope.js?v=28"></script>
+<script src="js/spectrum.js?v=10"></script>
+    <script src="js/pwm_generator.js?v=7"></script>
+    <script src="js/signal_generator.js?v=10"></script>
+    <script src="js/comp_tester.js?v=65"></script>
     <script src="js/logger.js?v=2"></script>
-    <script src="js/freqresp.js?v=72"></script>
-    <script src="js/sdr.js?v=41"></script>
+    <script src="js/freqresp.js?v=105"></script>
+    <script src="js/sdr.js?v=45"></script>
     <script src="js/sdr_scan.js?v=7"></script>
     <script src="js/modulator.js?v=7"></script>
+    <script src="js/calc.js?v=6"></script>
 
     <script>
         if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {

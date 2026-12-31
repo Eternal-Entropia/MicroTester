@@ -7,9 +7,10 @@
 // analyzer needs NO firmware change.
 //
 // Limits imposed by the current firmware: the device decimates every frame to
-// at most 800 points per channel, so the FFT length is bounded by that
+// at most 2048 buckets per channel, so the FFT length is bounded by that
 // (the effective size is reduced automatically to the largest power of two
-// that fits).
+// that fits). The oscilloscope asks for at least the selected FFT length of
+// samples/buckets while this analyzer is visible.
 
 (function () {
     'use strict';
@@ -21,7 +22,7 @@
 
     const S = {
         visible: false,
-        fftSize: 512,          // requested FFT length (power of two)
+        fftSize: 1024,         // requested FFT length (power of two)
         dBSpan: 60,            // vertical span in dB
         autoScale: true,       // follow the peak
         bins: null,            // magnitudes of the last FFT (volts)
@@ -240,6 +241,11 @@
         S.decimated = acq.decimated;
         S.step = acq.step;
         S.binHz = acq.rate / N;
+        // Keep the user marker's voltage in sync with every new frame.
+        if (S.markerHz !== null) {
+            const mBin = Math.min(bins.length - 1, Math.max(0, Math.round(S.markerHz / S.binHz)));
+            S.markerVolts = bins[mBin];
+        }
 
         // Peak search (skip the DC bin and the first bin, which is polluted by
         // the window's skirt).
@@ -420,7 +426,8 @@
             ctx.fillStyle = '#4ade80';
             ctx.textAlign = (mx > w * 0.7) ? 'right' : 'left';
             ctx.font = '11px "JetBrains Mono", monospace';
-            ctx.fillText('M ' + fmtHz(S.markerHz), mx + (mx > w * 0.7 ? -6 : 6), 32);
+            ctx.fillText('M ' + fmtHz(S.markerHz) + '  ' + fmtVolts(S.markerVolts),
+                mx + (mx > w * 0.7 ? -6 : 6), 32);
         }
 
         // Status strip at the bottom of the canvas: Fs / Nyq / FFT / dF /
@@ -496,6 +503,8 @@
             if (typeof window.applyOscSplit === 'function') window.applyOscSplit();
         }
         window.dispatchEvent(new Event('resize'));
+        // Let the oscilloscope restart with enough samples/buckets for the FFT.
+        window.dispatchEvent(new Event('osc-spectrum-changed'));
     }
 
     function onCanvasClick(ev) {
@@ -522,8 +531,9 @@
         if (selSize) {
             selSize.value = String(S.fftSize);
             selSize.addEventListener('change', () => {
-                S.fftSize = parseInt(selSize.value) || 512;
+                S.fftSize = parseInt(selSize.value) || 1024;
                 S.lastFrameSeq = -1;
+                window.dispatchEvent(new Event('osc-spectrum-changed'));
             });
         }
 

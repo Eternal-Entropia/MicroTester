@@ -8,7 +8,7 @@
 //
 // Architecture:
 //  - ADC1 @ fs (default 1 Msps, 8-bit) streamed via TIM2-triggered DMA into a
-//    24 KB circular buffer. Waterfall = on-MCU Hann(1024) + float32 FFT,
+//    30 KB circular buffer. Waterfall = on-MCU Hann(1024) + float32 FFT,
 //    512 log-magnitude bins at wfFps (~5 kB/s). Span = fs/2 (500 kHz @ 1 Msps).
 //  - Demod channel: digital NCO (cos LUT, 32-bit phase accumulator) + CIC
 //    decimator R=32 N=3 -> real stream at fs/32 (31.25 kS/s @ 1 Msps),
@@ -55,6 +55,10 @@
 //        (defaults 1000/10/0=PA1/8; adcBits 8 or 12)
 //        mode (optional, 0 when absent): bit0 = complex I/Q DDC (analyzer),
 //        bits1-2 = CIC R code (0=R32 default, 1=R16, 2=R8, 3=R4)
+//        bit3 = external Polyakov mixer LO runs in this session: the first
+//               12 KB of the pool are reserved for the sigma-delta DAC ring
+//               (CMD_SIGMA_DELTA_SINE) and the capture ring uses the 18 KB
+//               tail above it, so the LO table and ADC DMA never alias.
 void sdr_rx_start(uint16_t fsKHz, uint8_t wfFps, uint8_t pinIdx, uint8_t adcBits,
                   uint8_t modeBits);
 void sdr_rx_stop(void);

@@ -81,7 +81,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (lblSigTHigh)  lblSigTHigh.innerText  = formatTime(tHighSec);
             if (lblSigTLow)   lblSigTLow.innerText   = formatTime(tLowSec);
 
-            // Compute Timer PWM Resolution (STM32 Timer Clock = 84 MHz)
+            // Compute Timer PWM Resolution (timer clock = running SYSCLK, MT_PCLK2_HZ)
             const resSteps = Math.max(2, Math.floor(MT_PCLK2_HZ / freq));
             const resBits  = Math.log2(resSteps).toFixed(1);
             const stepPct  = (100.0 / resSteps);

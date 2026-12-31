@@ -176,13 +176,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function getSdMaxBytes() {
         const isOscActive = !!(window.oscState && window.oscState.running);
-        return isOscActive ? 12000 : 48000;
+        return isOscActive ? 16384 : 53248;
     }
 
     // --- 2nd-Order Sigma-Delta (Σ-Δ) Modulator Bitstream Generator ---
     function pickSdParams(freqHz) {
         // Choose the highest SPI bitrate whose full cycle fits the buffer:
-        // 48 KB (384,000 bits) when osc is stopped, 12 KB (96,000 bits) when osc is running.
+        // 52 KB (425,984 bits) when osc is stopped, 16 KB (131,072 bits) when osc is running.
         const maxBytes = getSdMaxBytes();
         const MAX_BITS = maxBytes * 8;
         let exp = 7;
@@ -196,47 +196,47 @@ document.addEventListener('DOMContentLoaded', () => {
         return { prescalerExp: exp, bitRate, minFreq, actual };
     }
 
+    // An SPI buffer of `bytes` bytes holds `bytes*8` bits and repeats forever.
+    // To be click-free it must contain an integer number of waveform cycles:
+    //     f_actual = bitRate * cycles / (bytes * 8)
+    // The old code stopped at the first candidate with < 0.1 bit rounding error
+    // and rounded cycles to whole bits, which left up to ~10 Hz error near 1 MHz
+    // (and worse close to simple fractions of the bit rate). Search every
+    // buffer length instead and pick the pair with the smallest frequency error.
+    function findBestSdPeriod(targetFreq, bitRate, maxBytes) {
+        let best = null;
+        for (let bytes = maxBytes; bytes >= 1; bytes--) {
+            const totalBits = bytes * 8;
+            const cycles = Math.round(totalBits * targetFreq / bitRate);
+            if (cycles < 1) continue;
+            const actualFreq = bitRate * cycles / totalBits;
+            const err = Math.abs(actualFreq - targetFreq);
+            if (!best || err < best.err - 1e-12) {
+                best = { numBytes: bytes, numCycles: cycles, actualFreq, err };
+                if (err === 0) break; // largest exact buffer already reached
+            }
+        }
+        return best;
+    }
+
     function generateSigmaDeltaBitstream(mode, freqHz, dutyPct = 50, amplitude = 0.75, order = 2, noiseColor = 'white') {
-        const { prescalerExp, bitRate } = pickSdParams(freqHz);
+        const { prescalerExp, bitRate, actual: targetFreq } = pickSdParams(freqHz);
         const SPI_FREQ = bitRate; // chosen SPI bit rate
-        const MAX_BYTES = getSdMaxBytes();   // 48 KB buffer alone or 12 KB in dual mode
+        const MAX_BYTES = getSdMaxBytes();   // 52 KB buffer alone or 16 KB in dual mode
         const MAX_BITS = MAX_BYTES * 8;
 
-        let idealPeriodBits = SPI_FREQ / Math.max(1, freqHz);
-        let numBytes = MAX_BYTES;
-        let numCycles = 1;
-
-        if (idealPeriodBits >= MAX_BITS) {
-            // BUG FIX 1: Fractional Phase Discontinuity.
-            // If the requested frequency is too low to fit 1 full cycle in 4KB (< 1281 Hz),
-            // we MUST force exactly 1 full cycle to fit in the maximum buffer to prevent phase jumps.
+        let numBytes, numCycles, actualFreq;
+        if (isNoiseMode(mode)) {
+            // Noise is not periodic in the waveform sense: always fill the whole
+            // buffer so the random sequence repeats as rarely as possible.
             numBytes = MAX_BYTES;
-            numCycles = 1;
+            numCycles = Math.max(1, Math.round(MAX_BITS * targetFreq / SPI_FREQ));
+            actualFreq = SPI_FREQ * numCycles / (numBytes * 8);
         } else {
-            // Medium/High frequency: find optimal integer number of full cycles that fit into MAX_BYTES
-            let maxK = Math.floor(MAX_BITS / idealPeriodBits);
-            if (maxK < 1) maxK = 1;
-
-            let bestBytes = MAX_BYTES;
-            let bestK = 1;
-            let minErr = Infinity;
-
-            for (let k = maxK; k >= 1; k--) {
-                let targetBits = k * idealPeriodBits;
-                let bytes = Math.round(targetBits / 8);
-                if (bytes > MAX_BYTES) continue;
-                if (bytes < 1) bytes = 1;
-                let actualBits = bytes * 8;
-                let err = Math.abs(actualBits - targetBits);
-                if (err < minErr) {
-                    minErr = err;
-                    bestBytes = bytes;
-                    bestK = k;
-                    if (err < 0.1) break;
-                }
-            }
-            numBytes = bestBytes;
-            numCycles = bestK;
+            const period = findBestSdPeriod(targetFreq, SPI_FREQ, MAX_BYTES);
+            numBytes = period.numBytes;
+            numCycles = period.numCycles;
+            actualFreq = period.actualFreq;
         }
 
         let totalBits = numBytes * 8;
@@ -302,7 +302,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (delta < 1e-3) break; // start state == end state -> seamless wrap
         }
 
-        const actualFreq = (SPI_FREQ * numCycles) / totalBits;
         return { buffer, totalBits, numBytes, actualFreq, prescalerExp, bitRate };
     }
 
@@ -335,6 +334,23 @@ document.addEventListener('DOMContentLoaded', () => {
         updateKnobUI(freq);
         updateDutyKnobUI(duty);
 
+        let sdInfo = null;
+        if (!isDc) {
+            // Dynamic ENOB & OverSampling Ratio (OSR) Calculation
+            const sd = pickSdParams(freq);
+            const osr = Math.max(1, Math.round(sd.bitRate / Math.max(1, sd.actual)));
+            const enob = Math.min(16, Math.max(1, Math.round(2.5 * Math.log2(osr) - 1.5)));
+            const levels = Math.pow(2, enob);
+            const stepPct = (100.0 / levels).toFixed(enob >= 10 ? 3 : 1);
+            // Real frequency produced by the periodic bitstream for this buffer.
+            let actualFreq = sd.actual;
+            if (mode.startsWith('sd_') && !isNoise) {
+                const period = findBestSdPeriod(sd.actual, sd.bitRate, getSdMaxBytes());
+                if (period) actualFreq = period.actualFreq;
+            }
+            sdInfo = { ...sd, actualFreq, osr, enob, levels, stepPct };
+        }
+
         if (isDc) {
             if (lblPwmDacPeriod) lblPwmDacPeriod.innerText = 'DC';
             if (lblPwmDacTHigh) lblPwmDacTHigh.innerText = 'Continuous';
@@ -350,15 +366,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (lblPwmDacTHigh) lblPwmDacTHigh.innerText = formatTime(tHighSec);
             if (lblPwmDacTLow) lblPwmDacTLow.innerText = formatTime(tLowSec);
 
-            // Dynamic ENOB & OverSampling Ratio (OSR) Calculation
-            const { bitRate: sdBitRate, actual: sdActualFreq } = pickSdParams(freq);
-            const osr = Math.max(1, Math.round(sdBitRate / Math.max(1, sdActualFreq)));
-            let enob = Math.min(16, Math.max(1, Math.round(2.5 * Math.log2(osr) - 1.5)));
-            const levels = Math.pow(2, enob);
-            const stepPct = (100.0 / levels).toFixed(enob >= 10 ? 3 : 1);
-
-            if (lblPwmDacResolution) lblPwmDacResolution.innerText = `${enob}-bit ENOB (${levels.toLocaleString()} levels @ OSR=${osr.toLocaleString()})`;
-            if (lblPwmDacStepPrecision) lblPwmDacStepPrecision.innerText = `±${stepPct}%`;
+            if (lblPwmDacResolution) lblPwmDacResolution.innerText = `${sdInfo.enob}-bit ENOB (${sdInfo.levels.toLocaleString()} levels @ OSR=${sdInfo.osr.toLocaleString()})`;
+            if (lblPwmDacStepPrecision) lblPwmDacStepPrecision.innerText = `±${sdInfo.stepPct}%`;
         }
 
         // Canvas Rendering
@@ -432,9 +441,8 @@ document.addEventListener('DOMContentLoaded', () => {
             ctx.stroke();
             ctx.shadowBlur = 0;
 
-            const { bitRate, actual: actualFreq } = pickSdParams(freq);
-            const osr = Math.max(1, Math.round(bitRate / Math.max(1, actualFreq)));
-            let enob = Math.min(16, Math.max(1, Math.round(2.5 * Math.log2(osr) - 1.5)));
+            const actualFreq = sdInfo ? sdInfo.actualFreq : freq;
+            const enob = sdInfo ? sdInfo.enob : 0;
 
             // Text Labels & Info Overlay
             ctx.fillStyle = '#38bdf8';
@@ -448,9 +456,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 ctx.fillText(`0.0V`, 16, h - 12);
             }
 
+            const df = actualFreq - freq;
+            const errStr = Math.abs(df) >= 0.0005
+                ? ` (Δ${Math.abs(df) < 1 ? Math.abs(df).toFixed(3) : Math.abs(df).toFixed(1)} Hz)`
+                : '';
             const infoStr = isDc ? `DC Level: ${(3.3 * duty / 100).toFixed(2)}V` :
                 (isNoise ? `Noise Bandwidth: ${formatFreq(actualFreq)}` :
-                    `Freq: ${formatFreq(actualFreq)}  |  ENOB: ${enob}-bit`);
+                    `Freq: ${formatFreq(actualFreq)}${errStr}  |  ENOB: ${enob}-bit`);
+            canvas.title = isDc ? '' : `Requested ${freq} Hz, bitstream repeat ${actualFreq.toFixed(6)} Hz`;
             ctx.fillStyle = '#cbd5e1';
             ctx.fillText(infoStr, w - ctx.measureText(infoStr).width - 16, 25);
         }
@@ -470,6 +483,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (pwmDacIndicator) pwmDacIndicator.classList.remove('active');
 
         if (isSigmaDelta) {
+            // On-device sine (CMD_SIGMA_DELTA_SINE -> sigma_delta_dac_play_sine)
+            // is intentionally NOT used by Signal Gen: every waveform here goes
+            // through the browser-built bitstream, so arbitrary non-PWM
+            // frequencies get the same optimal-period search below.
+            // Kept disabled for reference:
+            // const sinePayload = new Uint8Array(5); // [pin][freq LE32]
+            // sinePayload[0] = 0;
+            // new DataView(sinePayload.buffer).setUint32(1, freq, true);
+            // microTester.sendCommand(CMD_SIGMA_DELTA_SINE, sinePayload);
             const isNoise = isNoiseMode(mode);
             let freq = Math.max(1, Math.min(42000000, parseInt(cfgPwmDacFreq?.value || '1000')));
             if (isNoise && freq < 100000) freq = 100000;

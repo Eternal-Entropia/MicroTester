@@ -125,12 +125,30 @@
         return (v * 1000).toFixed(0) + ' mV';
     }
 
+    // ETS step rates (kHz) are a fixed set, NOT ">= 5000": at 120 MHz
+    // the 8-bit realtime ceiling (5454 kHz) crosses 5000 and must stay
+    // a realtime DMA rate, in the web UI and in firmware alike.
+    const ETS_RATES = new Set([5000, 10000, 20000]);
+
+    // Maximum realtime sample rate (kHz) allowed by the ADC clock, which
+    // follows the board's actual clock: stock 84 MHz -> 42 MHz ADCCLK
+    // (12-bit 2.8 MSPS, 8-bit 3.818 MSPS), OC 96 MHz -> 48 MHz ADCCLK
+    // (12-bit 3.2 MSPS, 8-bit 4.363 MSPS), OC 120 MHz -> 60 MHz ADCCLK
+    // (12-bit 4.0 MSPS, 8-bit 5.454 MSPS). MT_ADC_CLK_HZ is refreshed
+    // from PKT_OC_STATE by usb_protocol.js. The firmware clamps to the
+    // same limits (adcClkHz/15 or /11 from oc_busclk_hz()), so no
+    // firmware change is needed for the 120 MHz rates.
+    function maxRateKHzFor(resolution) {
+        const adcHz = (typeof MT_ADC_CLK_HZ === 'number' && MT_ADC_CLK_HZ > 0) ? MT_ADC_CLK_HZ : 42000000;
+        return Math.floor((resolution === 12 ? adcHz / 15 : adcHz / 11) / 1000);
+    }
+
     function rawToVolts(raw, ch) {
         if (ch === undefined) ch = oscState.multiChannel ? oscState.activeChannels[oscState.currentMultiIdx] : oscState.channel;
         if (ch === 0 || ch <= 3) {
             let freqComp = 0;
             if (oscState.biasEnabled) {
-                let maxRate = oscState.resolution === 12 ? 2800 : 3818;
+                let maxRate = maxRateKHzFor(oscState.resolution);
                 let actualRateKHz = Math.min(oscState.sampleRateKHz, maxRate);
                 // Roll-off compensation applies only ABOVE 1 MHz. Below that it must be 0,
                 // otherwise it injects a large negative DC shift (e.g. -1.98 V @ 100 kHz).
@@ -169,10 +187,18 @@
     // Storage layout: { [resolution]: { [rateKey]: [ch0, ch1, ch2, ch3] } }
     // rateKey = "<rate>" for bias OFF, "<rate>b" for bias ON — zero differs per bias.
     const RATE_ZERO_KEY = 'microtester_osc_rate_zero_v5';
-    const RATE_ZERO_MODES = {
-        12: [1, 10, 50, 100, 250, 500, 1000, 2000, 2800],
-        8: [1, 10, 50, 100, 250, 500, 1000, 2000, 2800, 3818, 5000, 10000, 20000]
-    };
+    function rateZeroModes() {
+        const base = {
+            12: [1, 10, 50, 100, 250, 500, 1000, 2000, 2800, 3200, 4000],
+            8: [1, 10, 50, 100, 250, 500, 1000, 2000, 2800, 3818, 4360, 5454, 5000, 10000, 20000]
+        };
+        const modes = {};
+        for (const resKey of Object.keys(base)) {
+            const max = maxRateKHzFor(parseInt(resKey, 10));
+            modes[resKey] = base[resKey].filter(rate => ETS_RATES.has(rate) || rate <= max);
+        }
+        return modes;
+    }
     const rateZeroRateKey = (rate, biasEnabled) => String(rate) + (biasEnabled ? 'b' : '');
 
     let rateZeroCache = (() => {
@@ -214,14 +240,15 @@
     function isEtsMode() {
         if (oscState.multiChannel) return false;
         if (oscState.acqMode) return oscState.acqMode === 'ets';
-        return oscState.sampleRateKHz >= 5000;
+        return ETS_RATES.has(oscState.sampleRateKHz);
     }
 
     function getRateZeroModeCount(ch) {
         const map = loadRateZeroMap();
+        const modes = rateZeroModes();
         let total = 0, calibrated = 0;
-        for (const resKey in RATE_ZERO_MODES) {
-            for (const rate of RATE_ZERO_MODES[resKey]) {
+        for (const resKey in modes) {
+            for (const rate of modes[resKey]) {
                 total++;
                 const entry = map[resKey] && map[resKey][rateZeroRateKey(rate, oscState.biasEnabled)];
                 const v = entry ? entry[ch] : undefined;
@@ -309,12 +336,13 @@
             oscState.triggerMode = 'auto';
 
             const map = loadRateZeroMap();
+            const modes = rateZeroModes();
             const errors = [];
             let step = 0;
             let totalSteps = 0;
-            for (const resKey in RATE_ZERO_MODES) totalSteps += RATE_ZERO_MODES[resKey].length;
+            for (const resKey in modes) totalSteps += modes[resKey].length;
 
-            for (const resKey in RATE_ZERO_MODES) {
+            for (const resKey in modes) {
                 const res = parseInt(resKey, 10);
                 oscState.resolution = res;
                 oscState.adcRes = (res === 12) ? 4095 : 255;
@@ -323,10 +351,10 @@
 
                 if (!map[resKey]) map[resKey] = {};
 
-                for (const rate of RATE_ZERO_MODES[resKey]) {
+                for (const rate of modes[resKey]) {
                     step++;
                     const biasLabel = oscState.biasEnabled ? "BIAS " : "NO-BIAS ";
-                    const modeLabel = `${res}-bit ${rate >= 5000 ? "(ETS) " : ""}@ ${rate} kHz (${biasLabel})`;
+                    const modeLabel = `${res}-bit ${ETS_RATES.has(rate) ? "(ETS) " : ""}@ ${rate} kHz (${biasLabel})`;
                     report(`Calibrating zero ${modeLabel} (${step}/${totalSteps})...`);
 
                     oscState.sampleRateKHz = rate;
@@ -393,13 +421,44 @@
     // The "AC chunk" setting: how many points the device puts into one frame.
     // The firmware decimates to that many min/max pairs (buckets); 0 = the
     // default 800. The value is only used in the non-ETS modes.
+    const MAX_OSC_BUCKETS = 2048;
+    const OSC_FRAME_BYTES = 12288; // MAX_FRAME_SIZE of the F401 osc frame buffer
     function readOscBuckets() {
         const sel = document.getElementById('cfgOscChunk');
         if (!sel) return 800;
         const samples = parseInt(sel.value) || 1600;
         let buckets = Math.floor(samples / 2);
         if (buckets < 16) buckets = 16;
-        if (buckets > 800) buckets = 800;
+        if (buckets > MAX_OSC_BUCKETS) buckets = MAX_OSC_BUCKETS;
+        return buckets;
+    }
+
+    // Number of buckets actually requested for the next frame. When the
+    // spectrum analyzer is open its FFT size sets a floor (real 2048-point
+    // FFT needs 2048 buckets), and the result is trimmed to the frame buffer
+    // for the active channel count / resolution so the firmware never has to
+    // clamp it silently.
+    function spectrumWantFft() {
+        const sp = window.oscSpectrum;
+        return (sp && sp.visible) ? Math.max(32, sp.fftSize | 0) : 0;
+    }
+    function pickOscBuckets(numCh, isEts, reqSamples) {
+        if (isEts) return 800;
+        let buckets = readOscBuckets();
+        const want = spectrumWantFft();
+        if (want) {
+            // While the spectrum is visible keep the whole frame raw: the
+            // bucket count covers both the FFT length and the requested time
+            // window (up to 2048), so the device does not decimate and the
+            // spectrum stays at the full ADC rate (Nyquist = ADC Fs / 2).
+            let need = Math.max(want, reqSamples | 0);
+            if (need > MAX_OSC_BUCKETS) need = MAX_OSC_BUCKETS;
+            if (need > buckets) buckets = need;
+        }
+        const bytesPerUnit = oscState.resolution === 12 ? 2 : 1;
+        const maxUnits = Math.floor(OSC_FRAME_BYTES / bytesPerUnit / Math.max(1, numCh));
+        const maxBuckets = Math.max(1, Math.floor(maxUnits / 2));
+        if (buckets > maxBuckets) buckets = maxBuckets;
         return buckets;
     }
 
@@ -1234,7 +1293,7 @@
     // ===== ManualAliasEnd =====
 
     function usMaxFsKHz() {
-        return oscState.resolution === 12 ? 2800 : 3818;
+        return maxRateKHzFor(oscState.resolution);
     }
 
     // ====================== Single-channel acquisition modes ======================
@@ -2174,45 +2233,43 @@
         // --- Sample Rate & Resolution ---
         const cfgOscSampleRate = document.getElementById('cfgOscSampleRate');
         const cfgOscResolution = document.getElementById('cfgOscResolution');
+        const allRateOptions = cfgOscSampleRate
+            ? Array.from(cfgOscSampleRate.options).map(o => ({ value: parseInt(o.value), text: o.textContent }))
+            : [];
 
         function updateSampleRateOptions() {
             if (!cfgOscSampleRate) return;
             const mode = oscState.acqMode || 'realtime';
-            const is12bit = oscState.resolution === 12;
+            const hwMax = maxRateKHzFor(oscState.resolution);
             const isMulti = oscState.multiChannel;
+            const is12 = oscState.resolution === 12;
 
-            const options = cfgOscSampleRate.options;
-            for (let i = 0; i < options.length; i++) {
-                const rateVal = parseInt(options[i].value);
-                let hide = false;
-                if (mode === 'ets') {
-                    hide = rateVal < 5000;   // ETS mode: only 5/10/20 MHz steps
-                } else {
-                    hide = rateVal >= 5000;  // other modes: no ETS steps
-                }
-                if (is12bit && rateVal > 2800 && rateVal < 5000) hide = true; // 12-bit realtime ceiling
-                if (isMulti && rateVal >= 5000) hide = true;         // ETS not available in multi-channel (hardware scan is used)
-                if (hide) {
-                    options[i].style.display = 'none';
-                    options[i].disabled = true;
-                } else {
-                    options[i].style.display = '';
-                    options[i].disabled = false;
-                }
-            }
-            const isHidden = (v) => {
-                for (let i = 0; i < options.length; i++) {
-                    if (parseInt(options[i].value) === v) return options[i].disabled;
-                }
+            // Rebuild the list instead of display:none: native <select> popups
+            // ignore CSS-hidden options on some browsers.
+            const visible = allRateOptions.filter((o) => {
+                const rateVal = o.value;
+                if (mode === 'ets') return ETS_RATES.has(rateVal) && !isMulti;
+                if (ETS_RATES.has(rateVal) || rateVal > hwMax) return false;
+                if (is12 && /8-bit/.test(o.text)) return false;
                 return true;
-            };
-
-            let cappedVal = parseInt(cfgOscSampleRate.value);
-            if (isNaN(cappedVal) || isHidden(cappedVal)) cappedVal = (mode === 'ets') ? 5000 : 100;
-            if (mode !== 'ets') {
-                if (is12bit && cappedVal > 2800) cappedVal = 2800;
-                if (cappedVal >= 5000) cappedVal = 100;
+            });
+            const prevVal = parseInt(cfgOscSampleRate.value);
+            cfgOscSampleRate.innerHTML = '';
+            for (const o of visible) {
+                const opt = document.createElement('option');
+                opt.value = String(o.value);
+                opt.textContent = o.text;
+                cfgOscSampleRate.appendChild(opt);
             }
+            const hasRate = (v) => visible.some(o => o.value === v);
+
+            let cappedVal = prevVal;
+            if (isNaN(cappedVal) || !hasRate(cappedVal)) cappedVal = (mode === 'ets') ? 5000 : 100;
+            if (mode !== 'ets') {
+                if (cappedVal > hwMax) cappedVal = 100;
+                if (ETS_RATES.has(cappedVal)) cappedVal = 100;
+            }
+            if (!hasRate(cappedVal)) cappedVal = visible.length ? visible[0].value : 100;
             cfgOscSampleRate.value = String(cappedVal);
             oscState.sampleRateKHz = cappedVal;
             // Scan/lock modes manage Fs internally: rate select is display-only there.
@@ -2250,8 +2307,45 @@
             updateSampleRateOptions();
         }
 
+        // Board clock changed (stock 84 MHz <-> OC 96 MHz after PKT_OC_STATE):
+        // refresh rate options and calibration badge for the new ADC clock.
+        window.addEventListener('mt-clock-changed', () => {
+            updateSampleRateOptions();
+            updateOscZeroBadge();
+        });
+        // Spectrum FFT size / visibility changed: restart so the capture asks
+        // for enough samples/buckets for the selected FFT length.
+        window.addEventListener('osc-spectrum-changed', () => {
+            if (oscState.running) restartOsc();
+        });
+
         // --- Acquisition Mode: Real-time | ETS | Auto HF | Aliasing | Undersample ---
+        // Auto HF / Aliasing / Manual Aliasing / Undersample are experimental:
+        // they are only selectable after enabling the switch in Oscilloscope Settings.
         const cfgOscMode = document.getElementById('cfgOscMode');
+        const cfgOscExperimental = document.getElementById('cfgOscExperimental');
+        const OSC_EXP_MODES_KEY = 'microtester_osc_experimental_modes';
+        function isExperimentalAcqMode(mode) {
+            return mode === 'autohf' || mode === 'alias' || mode === 'malias' || mode === 'usample';
+        }
+        function experimentalModesEnabled() {
+            return !cfgOscExperimental || !!cfgOscExperimental.checked;
+        }
+        function syncExperimentalModeOptions() {
+            const enabled = experimentalModesEnabled();
+            if (cfgOscMode) {
+                cfgOscMode.querySelectorAll('option[data-experimental="1"]').forEach((opt) => {
+                    opt.disabled = !enabled;
+                    opt.hidden = !enabled;
+                });
+                if (!enabled && isExperimentalAcqMode(cfgOscMode.value)) {
+                    cfgOscMode.value = 'realtime';
+                    applyOscMode();
+                    return;
+                }
+            }
+            usSyncFcVisibility();
+        }
         function applyOscMode() {
             const mode = cfgOscMode ? cfgOscMode.value : 'realtime';
             usRestoreChannels();
@@ -2270,9 +2364,25 @@
             usSyncFcVisibility();
             if (oscState.running) startOsc();
         }
+        if (cfgOscExperimental) {
+            let expSaved = false;
+            try { expSaved = localStorage.getItem(OSC_EXP_MODES_KEY) === '1'; } catch (e) { /* ignore */ }
+            cfgOscExperimental.checked = expSaved;
+            cfgOscExperimental.addEventListener('change', () => {
+                try { localStorage.setItem(OSC_EXP_MODES_KEY, cfgOscExperimental.checked ? '1' : '0'); } catch (e) { /* ignore */ }
+                syncExperimentalModeOptions();
+            });
+        }
         if (cfgOscMode) {
-            cfgOscMode.addEventListener('change', applyOscMode);
-            oscState.acqMode = cfgOscMode.value || 'realtime';
+            cfgOscMode.addEventListener('change', () => {
+                if (!experimentalModesEnabled() && isExperimentalAcqMode(cfgOscMode.value)) {
+                    cfgOscMode.value = 'realtime';
+                }
+                applyOscMode();
+            });
+            oscState.acqMode = experimentalModesEnabled() ? (cfgOscMode.value || 'realtime') : 'realtime';
+            if (!experimentalModesEnabled()) cfgOscMode.value = 'realtime';
+            syncExperimentalModeOptions();
             usSyncFcVisibility();
             applySingleChannelLock(); // boot: honour the pre-selected mode
         }
@@ -2625,7 +2735,7 @@
         payload[7] = modeMap[oscState.triggerMode] || 0;
 
         const isEtsReq = isEtsMode();
-        const maxHwRate = oscState.resolution === 12 ? 2800 : 3818;
+        const maxHwRate = maxRateKHzFor(oscState.resolution);
         const effectiveRateKHz = isEtsReq ? Math.min(reqRate, 6000) : Math.min(reqRate, maxHwRate);
         const numCh = oscState.multiChannel ? oscState.activeChannels.length : 1;
 
@@ -2637,7 +2747,18 @@
 
         const maxSamplesTotal = oscState.resolution === 12 ? 7500 : 15000;
         const maxSamplesPerCh = Math.floor(maxSamplesTotal / numCh);
+        // Spectrum analyzer open: make sure the frame holds at least the
+        // selected FFT length so the browser can run a real N-point FFT.
+        const wantFft = spectrumWantFft();
+        if (wantFft && samplesOnScreen < wantFft) samplesOnScreen = wantFft;
         if (samplesOnScreen > maxSamplesPerCh) samplesOnScreen = maxSamplesPerCh;
+
+        // Frame size: buckets = min/max pairs per frame (0 = the default 800).
+        // The ETS modes need the untouched capture, so they keep the default.
+        oscState.oscBuckets = isEtsReq ? 800 : pickOscBuckets(numCh, isEtsReq, samplesOnScreen);
+        // Spectrum open: cap the raw request to what fits in the frame instead
+        // of letting the firmware decimate (peak-detect corrupts the FFT).
+        if (wantFft && samplesOnScreen > oscState.oscBuckets) samplesOnScreen = oscState.oscBuckets;
 
         payload[8] = samplesOnScreen & 0xFF;
         payload[9] = (samplesOnScreen >> 8) & 0xFF;
@@ -2645,11 +2766,8 @@
         payload[11] = oscState.resolution === 12 ? 1 : 0;
         payload[12] = oscState.sessionId;
         payload[13] = reqChannel;  // trigger channel index (for single mode == only channel)
-        // Frame size: buckets = min/max pairs per frame (0 = the default 800).
-        // The ETS modes need the untouched capture, so they keep the default.
-        oscState.oscBuckets = isEtsMode() ? 800 : readOscBuckets();
-        payload[14] = isEtsMode() ? 0 : (oscState.oscBuckets & 0xFF);
-        payload[15] = isEtsMode() ? 0 : ((oscState.oscBuckets >> 8) & 0xFF);
+        payload[14] = isEtsReq ? 0 : (oscState.oscBuckets & 0xFF);
+        payload[15] = isEtsReq ? 0 : ((oscState.oscBuckets >> 8) & 0xFF);
 
         // Remember what we asked firmware for (used by measurements & decimation logic)
         oscState.isEts = isEtsReq;
@@ -2744,7 +2862,7 @@
         payload[7] = modeMap[oscState.triggerMode] || 0;
 
         const isEtsReq = isEtsMode();
-        const maxHwRate = oscState.resolution === 12 ? 2800 : 3818;
+        const maxHwRate = maxRateKHzFor(oscState.resolution);
         const effectiveRateKHz = isEtsReq ? Math.min(reqRate, 6000) : Math.min(reqRate, maxHwRate);
         const numCh = oscState.multiChannel ? chs.length : 1;
 
@@ -2756,7 +2874,14 @@
 
         const maxSamplesTotal = oscState.resolution === 12 ? 7500 : 15000;
         const maxSamplesPerCh = Math.floor(maxSamplesTotal / numCh);
+        const wantFft = spectrumWantFft();
+        if (wantFft && samplesOnScreen < wantFft) samplesOnScreen = wantFft;
         if (samplesOnScreen > maxSamplesPerCh) samplesOnScreen = maxSamplesPerCh;
+
+        // Frame size: buckets = min/max pairs per frame (0 = the default 800)
+        oscState.oscBuckets = isEtsReq ? 800 : pickOscBuckets(numCh, isEtsReq, samplesOnScreen);
+        // Spectrum open: keep raw (no decimation) by capping the request
+        if (wantFft && samplesOnScreen > oscState.oscBuckets) samplesOnScreen = oscState.oscBuckets;
 
         payload[8] = samplesOnScreen & 0xFF;
         payload[9] = (samplesOnScreen >> 8) & 0xFF;
@@ -2764,10 +2889,8 @@
         payload[11] = oscState.resolution === 12 ? 1 : 0;
         payload[12] = oscState.sessionId;
         payload[13] = reqChannel;
-        // Frame size: buckets = min/max pairs per frame (0 = the default 800)
-        oscState.oscBuckets = isEtsMode() ? 800 : readOscBuckets();
-        payload[14] = isEtsMode() ? 0 : (oscState.oscBuckets & 0xFF);
-        payload[15] = isEtsMode() ? 0 : ((oscState.oscBuckets >> 8) & 0xFF);
+        payload[14] = isEtsReq ? 0 : (oscState.oscBuckets & 0xFF);
+        payload[15] = isEtsReq ? 0 : ((oscState.oscBuckets >> 8) & 0xFF);
 
         // Remember what we asked firmware for
         oscState.isEts = isEtsReq;

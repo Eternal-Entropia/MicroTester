@@ -5,30 +5,133 @@ document.addEventListener('DOMContentLoaded', () => {
     const L = window.MTLogger;
     if (L) L.log('fr:init', 'FR panel init');
 
-    const STORAGE_KEY = 'mt_fr_cal_v1';
+    const FR_CAL_LEGACY_KEY = 'mt_fr_cal_v1';
+
+    // FR calibration is clock-specific: snapped timer frequencies, the FR
+    // ceiling (1.4 vs 1.6 MHz) and the >1 MHz ADC path all depend on SYSCLK,
+    // so stock (84 MHz) and OC (96 MHz) keep separate calibration slots.
+    // ETS adds a second dimension: the ETS (phase-binned) measurement path
+    // has different magnitude/phase systematics above the realtime ceiling
+    // (aperture sinc, tick-quantised phase), so ETS on/off keep fully
+    // separate slots ('stock84' vs 'stock84_ets', etc.) — a Direct loopback
+    // calibration done with ETS on covers 15 MHz and is never mixed into
+    // the realtime profile, and vice versa. calProfile tracks the slot
+    // state.* belongs to; saveCal() always writes there, never to whatever
+    // clock/ETS state happens to be current. Toggling ETS in Settings (or
+    // a clock change) flushes the current slot and loads the other one,
+    // exactly like the clock-change handler below.
+    function frCalBaseProfile() {
+        const hz = (typeof MT_SYSCLK_HZ === 'number' && MT_SYSCLK_HZ > 0) ? MT_SYSCLK_HZ : 84000000;
+        return hz >= 110000000 ? 'oc120' : (hz >= 90000000 ? 'oc96' : 'stock84');
+    }
+    function frCalProfile() {
+        const base = frCalBaseProfile();
+        return frEtsEnabled() ? base + '_ets' : base;
+    }
+    function frCalStorageKey(profile) { return FR_CAL_LEGACY_KEY + '_' + profile; }
+    // Initialised once chkEts exists (frEtsEnabled reads it) and refreshed
+    // when the persisted ETS setting is restored below.
+    let calProfile = '';
+    let calBorrowedFrom = ''; // other profile whose real loopback ref was reused
+    function frCalClockLabel() {
+        const base = (calProfile || '').indexOf('oc120') === 0 ? '120 MHz OC'
+            : ((calProfile || '').indexOf('oc96') === 0 ? '96 MHz OC' : '84 MHz stock');
+        return base + ((calProfile || '').slice(-4) === '_ets' ? ' + ETS' : '');
+    }
     const FR_MODE_DIRECT = 0;
     const FR_MODE_DIODE = 1;
     const FR_MODE_SINE = 2;
     const FR_MODE_DIRECT470 = 3;   // Direct copy, TP1 return via RH 470k instead of RL 680
     const FR_MODE_DIRECT8 = 4;     // Legacy Direct: PA8 meander -> DUT -> PB0 (header pins)
+    const FR_MODE_SINE_HS = 5;     // Hi-Speed Sine: same sigma-delta PB5 drive as Sine,
+    const FR_MODE_VNA = 6;         // VNA transfer mode: two ADC captures (PA7=Vref, PB0=Vdut)
+                                   // return the complex ratio Vdut/Vref; ETS -> 15 MHz
+                                   // aliased Goertzel above the realtime ceiling (ETS ≤15 MHz)
 
     const FR_OUT_PIN = 0;
     const FR_IN_PIN = 7;
+
+    // Runtime FR sweep ceiling: mirrors firmware fr_max_freq_hz() —
+    // 1.4 MHz stock, 1.6 MHz at 96 MHz, 2.0 MHz at 120 MHz.
+    function frMaxFreqHz() {
+        if (typeof MT_FR_DIRECT_LIMIT_HZ === 'number' && MT_FR_DIRECT_LIMIT_HZ > 0) {
+            return MT_FR_DIRECT_LIMIT_HZ;
+        }
+        const adcMax = (typeof MT_ADC_MAX_12B_HZ === 'number' && MT_ADC_MAX_12B_HZ > 0)
+            ? MT_ADC_MAX_12B_HZ : 2800000;
+        return Math.floor(adcMax / 2);
+    }
+
+    // ETS (equivalent-time) HF extension, opt-in via the Settings panel
+    // toggle (cfgFrEts): Direct modes measure above the realtime ceiling
+    // by phase-binned bursts (firmware fr_measure_ets), and Sine HS measures
+    // above it with the same sigma-delta drive via an undersampled (aliased)
+    // Goertzel (firmware fr_measure_sine_hs), both up to this requested
+    // frequency, with a separate '_ets' calibration profile (above). The
+    // same setting extends the component-tester LC/inductor FR sweeps
+    // (comp_tester.js reads it from localStorage). Mirrors FR_ETS_MAX_HZ
+    // in freq_resp.h. Legacy Sine (FR_MODE_SINE) and Diode keep their
+    // existing ceilings.
+    const FR_ETS_MAX_HZ = 15000000;
+    // Calibration menu mode cards: frontend key -> FR mode, whether ETS
+    // extends its ceiling, and the wiring hint shown under the menu.
+    const FR_CAL_MODE_META = {
+        direct: {
+            mode: FR_MODE_DIRECT, etsExtends: true,
+            hint: 'Loopback: connect <strong>TP2 (PA6)</strong> directly to <strong>TP1 (PA7)</strong> with a jumper (bypass the DUT). Return path 680Ω.'
+        },
+        direct470: {
+            mode: FR_MODE_DIRECT470, etsExtends: true,
+            hint: 'Loopback: connect <strong>TP2 (PA6)</strong> directly to <strong>TP1 (PA7)</strong> with a jumper (bypass the DUT). Return path RH 470k.'
+        },
+        direct8: {
+            mode: FR_MODE_DIRECT8, etsExtends: true,
+            hint: 'Loopback: connect <strong>PA8</strong> (meander out) directly to <strong>PB0</strong> (ADC in) with a jumper (bypass the DUT).'
+        },
+        sine: {
+            mode: FR_MODE_SINE, etsExtends: false,
+            hint: 'Loopback: connect <strong>PB5 (Σ-Δ DAC)</strong> directly to <strong>PB0 (ADC input)</strong> with a jumper. <strong style="color:#f59e0b;">Do NOT connect the DUT yet.</strong>'
+        },
+        sinehs: {
+            mode: FR_MODE_SINE_HS, etsExtends: true,
+            hint: 'Loopback: connect <strong>PB5 (Σ-Δ DAC)</strong> directly to <strong>PB0 (ADC input)</strong> with a jumper. <strong style="color:#f59e0b;">Do NOT connect the DUT yet.</strong>'
+        },
+        diode: {
+            mode: FR_MODE_DIODE, etsExtends: false,
+            hint: 'Two steps: (1) disconnect PA8 from the diode detector and measure zero; (2) connect <strong>PA8</strong> to the diode detector input, detector output to <strong>PB0</strong>, and measure the reference.'
+        }
+    };
+    function frEtsEnabled() {
+        return !!(chkEts && chkEts.checked);
+    }
+    function frCeilingHzForMode(m) {
+        const nm = normalizeMode(m);
+        if (nm === FR_MODE_DIODE) return 42000000;
+        if (nm === FR_MODE_SINE) return frMaxFreqHz();
+        if (nm === FR_MODE_SINE_HS) return frEtsEnabled() ? FR_ETS_MAX_HZ : frMaxFreqHz();
+        return frEtsEnabled() ? FR_ETS_MAX_HZ : frMaxFreqHz();
+    }
 
     // State
     const state = {
         sweeping: false,
         busy: false,
+        continuous: false,
         zero: { diode: 0, direct: 0 },
         ref: [],
         dut: [],
         outPin: 0,
         inPin: 7,
         fmin: 20,
-        fmax: 1000000,
+        fmax: 1400000,
         n: 256,
         oversample: 128,
+        ets: false,
         mode: 'direct',
+        vna: false,
+        vnaType: 's21',
+        vnaRs: 50,
+        vnaZ0: 50,
         viewMode: 'gain', // 'gain' (АЧХ), 'phase' (ФЧХ), 'both' (Боде)
         calFmin: 0,
         calFmax: 0,
@@ -38,6 +141,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Cache & pending request state
     let refIndex = null;
+    // VNA per-profile calibration (raw complex H = Vdut/Vref at each standard)
+    let vnaCal = { thru: [], open: [], short: [], load: [] };
     let refDirty = true;
     let pendingFreq = null;
     let pendingResolve = null;
@@ -61,13 +166,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const legendPhase = document.getElementById('legendFrPhase');
 
     const btnStop = document.getElementById('btnFrStop');
-    const btnCalibDiode = document.getElementById('btnFrCalibDiode');
-    const btnCalibDirect = document.getElementById('btnFrCalibDirect');
-    const btnCalibDirect470 = document.getElementById('btnFrCalibDirect470');
-    const btnCalibDirect8 = document.getElementById('btnFrCalibDirect8');
-    const btnCalibSine = document.getElementById('btnFrCalibSine');
+    const btnCalibOpen = document.getElementById('btnFrCalibOpen');
+    const btnCalibOpenFr = document.getElementById('btnFrCalibOpenFr');
     const btnCalibReset = document.getElementById('btnFrCalibReset');
     const frCalibStatus = document.getElementById('frCalibStatus');
+    const frCalibEtsBadge = document.getElementById('frCalibEtsBadge');
     const frCalibLive = document.getElementById('frCalibLive');
     const frCalibZeroVal = document.getElementById('frCalibZeroVal');
     const frCalibRefVal = document.getElementById('frCalibRefVal');
@@ -77,6 +180,17 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnFrModalNext = document.getElementById('btnFrModalNext');
     const btnFrModalCancel = document.getElementById('btnFrModalCancel');
     const btnFrModalClose = document.getElementById('btnFrModalClose');
+    const frCalMenuPane = document.getElementById('frCalMenuPane');
+    const frCalProgressPane = document.getElementById('frCalProgressPane');
+    const frCalEtsBar = document.getElementById('frCalEtsBar');
+    const frCalEtsState = document.getElementById('frCalEtsState');
+    const frCalProfileText = document.getElementById('frCalProfileText');
+    const frCalRangeText = document.getElementById('frCalRangeText');
+    const frCalMenuHint = document.getElementById('frCalMenuHint');
+    const frCalAccuracyHint = document.getElementById('frCalAccuracyHint');
+    const chkFrCalEts = document.getElementById('chkFrCalEts');
+    const selFrCalPoints = document.getElementById('frCalibPoints');
+    const selFrCalOversample = document.getElementById('frCalibOversample');
     const statusEl = document.getElementById('lblFrStatus');
     const rangeEl = document.getElementById('lblFrRange');
     const canvas = document.getElementById('frCanvas');
@@ -88,6 +202,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const inpFmin = document.getElementById('cfgFrFmin');
     const inpFmax = document.getElementById('cfgFrFmax');
     const chkShowFc = document.getElementById('cfgFrShowFc');
+    const chkContinuous = document.getElementById('cfgFrContinuous');
+    const chkEts = document.getElementById('cfgFrEts');
+    // VNA toggle + VNA configuration card
+    const chkVna = document.getElementById('cfgFrVna');
+    const cardFrVna = document.getElementById('cardFrVna');
+    const selVnaType = document.getElementById('cfgVnaType');
+    const inpVnaRs = document.getElementById('cfgVnaRs');
+    const inpVnaZ0 = document.getElementById('cfgVnaZ0');
+    const fldVnaRs = document.getElementById('fldVnaRs');
+    const btnVnaCalThru = document.getElementById('btnVnaCalThru');
+    const btnVnaCalOpen = document.getElementById('btnVnaCalOpen');
+    const btnVnaCalShort = document.getElementById('btnVnaCalShort');
+    const btnVnaCalLoad = document.getElementById('btnVnaCalLoad');
+    const btnVnaCalClear = document.getElementById('btnVnaCalClear');
+    const lblVnaCalStatus = document.getElementById('lblVnaCalStatus');
+    const lblVnaHint = document.getElementById('lblVnaHint');
+    calProfile = frCalProfile(); // chkEts now exists; refreshed again on ETS restore below
 
     function resetGraphView() {
         viewLo = 0;
@@ -101,11 +232,53 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function normalizeMode(m) {
+        if (m === 'vna' || m === FR_MODE_VNA || m === 6 || m === '6') return FR_MODE_VNA;
+        if (m === 'sinehs' || m === 'sine_hs' || m === FR_MODE_SINE_HS || m === 5 || m === '5') return FR_MODE_SINE_HS;
         if (m === 'sine' || m === FR_MODE_SINE || m === 2 || m === '2') return FR_MODE_SINE;
         if (m === 'direct470' || m === FR_MODE_DIRECT470 || m === 3 || m === '3') return FR_MODE_DIRECT470;
         if (m === 'direct8' || m === FR_MODE_DIRECT8 || m === 4 || m === '4') return FR_MODE_DIRECT8;
         if (m === 'direct' || m === FR_MODE_DIRECT || m === 0 || m === '0') return FR_MODE_DIRECT;
         return FR_MODE_DIODE;
+    }
+
+    // VNA drive generator: in VNA mode the FR Measurement Mode dropdown
+    // selects which FR generator drives the fixture (same pins/waveforms as
+    // FR). These helpers map that selection to the firmware vnaGen byte,
+    // storage slot, label and drive pin.
+    function vnaGenMode() {
+        const g = normalizeMode(state.mode);
+        return (g === FR_MODE_VNA) ? FR_MODE_SINE : g;
+    }
+    function vnaGenId() {
+        const g = vnaGenMode();
+        if (g === FR_MODE_SINE_HS) return 'sinehs';
+        if (g === FR_MODE_DIRECT) return 'direct';
+        if (g === FR_MODE_DIRECT470) return 'direct470';
+        if (g === FR_MODE_DIRECT8) return 'direct8';
+        if (g === FR_MODE_DIODE) return 'diode';
+        return 'sine';
+    }
+    function vnaGenLabel() {
+        const g = vnaGenMode();
+        if (g === FR_MODE_SINE_HS) return 'Sine HS (PB5 DAC)';
+        if (g === FR_MODE_DIRECT) return 'Direct (TP2/PA6 PWM)';
+        if (g === FR_MODE_DIRECT470) return 'Direct470 (TP2/PA6 PWM)';
+        if (g === FR_MODE_DIRECT8) return 'Direct8 (PA8 Meander)';
+        if (g === FR_MODE_DIODE) return 'Diode (PA8 scalar detector)';
+        return 'Sine (PB5 DAC)';
+    }
+    function vnaDrivePin() {
+        const g = vnaGenMode();
+        if (g === FR_MODE_SINE || g === FR_MODE_SINE_HS) return 'PB5 (DAC)';
+        if (g === FR_MODE_DIRECT || g === FR_MODE_DIRECT470) return 'TP2/PA6 (PWM)';
+        return 'PA8 (Meander)';
+    }
+    // Resolve the physical generator behind a point mode. FR_MODE_VNA maps
+    // to the currently selected FR generator so snapping and point building
+    // behave exactly like FR for that generator.
+    function effectiveSourceMode(mode) {
+        const nm = normalizeMode(mode);
+        return (nm === FR_MODE_VNA) ? vnaGenMode() : nm;
     }
 
     function parseFreqString(str, fallback = 20) {
@@ -143,6 +316,10 @@ document.addEventListener('DOMContentLoaded', () => {
     // Snap PWM-mode requests to f_hw: then the frequency stored for cal/DUT
     // points is the one PA8 really generates, instead of a round number that
     // the timer cannot produce (e.g. 990 kHz -> 988235 Hz).
+    // f_hw is floored to integer Hz (not rounded): the firmware reprograms
+    // the timer by rounded ticks, and floor(CLK/f_hw) reproduces the tick
+    // count exactly, while a rounded-up value can floor to one tick less
+    // in the core's integer math and drive one quantum off.
     function snapPwmFreq(f) {
         if (!isFinite(f) || f <= 0) return f;
         f = Math.min(42000000, Math.max(1, Math.round(f)));
@@ -153,29 +330,152 @@ document.addEventListener('DOMContentLoaded', () => {
         for (let p = Math.max(2, period - 1); p <= period + 1; p++) {
             const presc = Math.floor(p / 65536) + 1;
             const ticks = Math.max(1, Math.floor(p / presc));
-            const hw = Math.round(MT_PCLK2_HZ / (ticks * presc));
+            const hw = Math.floor(MT_PCLK2_HZ / (ticks * presc));
             const err = Math.abs(hw - f);
             if (err < bestErr) { bestErr = err; best = hw; }
         }
         return Math.max(1, Math.min(42000000, best));
     }
 
+    // Apply the hardware snap only for PWM-driven modes (Direct/Diode); for
+    // VNA points resolve the selected FR generator first, so Sine/Sine HS
+    // stay on the exact DDS frequency while PWM generators snap like FR.
+    function snapForMode(f, mode) {
+        const nm = effectiveSourceMode(mode);
+        if (nm === FR_MODE_DIRECT || nm === FR_MODE_DIRECT470 || nm === FR_MODE_DIRECT8 || nm === FR_MODE_DIODE) {
+            return snapPwmFreq(f);
+        }
+        return Math.round(f);
+    }
+
+    // Distinct frequencies the selected mode can really generate.
+    // PWM timer frequencies quantize to PA8 clock/N, so a linear request at
+    // high frequency collapses onto fewer hardware values (e.g. 256 requested
+    // -> 188 unique). Keep the snapped targets, then split the largest gaps
+    // with other real timer frequencies until n distinct points exist (or the
+    // requested range simply has no more distinct hardware frequencies).
+    function buildHardwarePoints(fmin, fmax, n, mode) {
+        fmin = Math.max(1, Math.round(fmin));
+        fmax = Math.max(fmin, Math.round(fmax));
+        n = Math.max(2, Math.round(n));
+        const nm = normalizeMode(mode);
+        const src = effectiveSourceMode(mode);
+        if (fmax === fmin) return [snapForMode(fmin, nm)];
+        if (src === FR_MODE_SINE || src === FR_MODE_SINE_HS) {
+            const out = [];
+            const seen = new Set();
+            for (let i = 0; i < n; i++) {
+                const f = Math.round(fmin + (fmax - fmin) * i / (n - 1));
+                if (!seen.has(f)) { seen.add(f); out.push(f); }
+            }
+            return out;
+        }
+
+        const out = [];
+        const seen = new Set();
+        for (let i = 0; i < n; i++) {
+            const f = snapPwmFreq(Math.round(fmin + (fmax - fmin) * i / (n - 1)));
+            if (!seen.has(f)) { seen.add(f); out.push(f); }
+        }
+        out.sort((a, b) => a - b);
+        if (out.length >= n) return out.slice(0, n);
+
+        // Candidate pool of real PWM frequencies (linear + logarithmic).
+        const M = Math.min(12000, Math.max(512, n * 2));
+        const pool = new Set();
+        const linStep = (fmax - fmin) / (M - 1);
+        let t = fmin;
+        for (let i = 0; i < M; i++, t += linStep) {
+            pool.add(snapPwmFreq(Math.round(t)));
+        }
+        if (fmax > fmin * 1.01) {
+            const mult = Math.pow(fmax / fmin, 1 / (M - 1));
+            t = fmin;
+            for (let i = 0; i < M; i++, t *= mult) {
+                pool.add(snapPwmFreq(Math.round(t)));
+            }
+        }
+        const C = Array.from(pool).sort((a, b) => a - b);
+
+        // Max-heap of gaps between chosen points, largest absolute gap first.
+        const heap = [];
+        const pushGap = (a, b) => {
+            if (b - a <= 1) return;
+            heap.push([b - a, a, b]);
+            let i = heap.length - 1;
+            while (i > 0) {
+                const p = (i - 1) >> 1;
+                if (heap[p][0] >= heap[i][0]) break;
+                const t = heap[p]; heap[p] = heap[i]; heap[i] = t;
+                i = p;
+            }
+        };
+        const popGap = () => {
+            const top = heap[0];
+            const last = heap.pop();
+            if (heap.length) {
+                heap[0] = last;
+                let i = 0;
+                for (;;) {
+                    const l = i * 2 + 1, r = l + 1;
+                    let m = i;
+                    if (l < heap.length && heap[l][0] > heap[m][0]) m = l;
+                    if (r < heap.length && heap[r][0] > heap[m][0]) m = r;
+                    if (m === i) break;
+                    const t = heap[m]; heap[m] = heap[i]; heap[i] = t;
+                    i = m;
+                }
+            }
+            return top;
+        };
+        const nearestInside = (a, b) => {
+            const mid = (a + b) / 2;
+            let lo = 0, hi = C.length;
+            while (lo < hi) {
+                const m = (lo + hi) >> 1;
+                if (C[m] < mid) lo = m + 1; else hi = m;
+            }
+            let best = null, bestErr = Infinity;
+            if (lo - 1 >= 0 && C[lo - 1] > a) {
+                best = C[lo - 1];
+                bestErr = Math.abs(mid - best);
+            }
+            if (lo < C.length && C[lo] < b) {
+                const err = Math.abs(C[lo] - mid);
+                if (err < bestErr) { best = C[lo]; bestErr = err; }
+            }
+            return best;
+        };
+
+        for (let i = 0; i + 1 < out.length; i++) pushGap(out[i], out[i + 1]);
+        while (out.length < n && heap.length) {
+            const gap = popGap();
+            const c = nearestInside(gap[1], gap[2]);
+            if (c === null || seen.has(c)) continue;
+            seen.add(c);
+            out.push(c);
+            pushGap(gap[1], c);
+            pushGap(c, gap[2]);
+        }
+        return out.sort((a, b) => a - b);
+    }
+
     function buildUniversalCalPoints(mode, n) {
         const m = normalizeMode(mode);
         const pts = [];
 
+        const maxF = frCeilingHzForMode(m);
         if (n && n >= 4) {
-            // Custom uniform linear grid with n points across the mode's full range
-            const range = (m === FR_MODE_DIODE) ? [10, 42000000] : [10, 1000000];
-            const N = Math.round(n);
-            for (let i = 0; i < N; i++) {
-                pts.push(Math.round(range[0] + (range[1] - range[0]) * i / (N - 1)));
-            }
-        } else if (m === FR_MODE_SINE) {
-            // Exactly 1024 points linear grid across 10 Hz – 1,000,000 Hz
+            // Custom uniform grid with n points across the mode's full range,
+            // expanded to n distinct real hardware frequencies where possible.
+            const range = (m === FR_MODE_DIODE) ? [10, 42000000] : [10, maxF];
+            return buildHardwarePoints(range[0], range[1], Math.round(n), m);
+        } else if (m === FR_MODE_SINE || m === FR_MODE_SINE_HS) {
+            // Exactly 1024 points linear grid across 10 Hz – runtime max
+            // (realtime ceiling for Sine; up to 15 MHz for Sine HS with ETS)
             const N = 1024;
             const fmin = 10;
-            const fmax = 1000000;
+            const fmax = maxF;
             for (let i = 0; i < N; i++) {
                 const f = Math.round(fmin + (fmax - fmin) * i / (N - 1));
                 pts.push(f);
@@ -184,8 +484,14 @@ document.addEventListener('DOMContentLoaded', () => {
             const baseGrid = [
                 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
                 20000, 50000, 100000, 200000, 300000, 400000, 500000,
-                600000, 700000, 800000, 900000, 1000000
-            ];
+                600000, 700000, 800000, 900000, 1000000,
+                1100000, 1200000, 1300000, 1400000, 1500000, 1600000,
+                // ETS range (only reached when the ETS ceiling > 1.6 MHz);
+                // snapped to real timer frequencies below.
+                1800000, 2000000, 2500000, 3000000, 3500000, 4000000,
+                5000000, 6000000, 7000000, 8000000, 9000000, 10000000,
+                11000000, 12000000, 13000000, 14000000, 15000000
+            ].filter(f => f <= maxF);
             pts.push(...baseGrid);
         } else {
             const baseGrid = [
@@ -196,7 +502,10 @@ document.addEventListener('DOMContentLoaded', () => {
             pts.push(...baseGrid);
         }
 
-        return Array.from(new Set(pts.map(f => Math.round(f)))).sort((a, b) => a - b);
+        // Snap to real hardware frequencies and drop duplicates: above
+        // ~500 kHz several requested grid points collapse onto the same
+        // timer frequency and would just be measured again identically.
+        return Array.from(new Set(pts.map(f => snapForMode(Math.round(f), m)))).sort((a, b) => a - b);
     }
 
     function getDefaultRef(mode) {
@@ -206,7 +515,20 @@ document.addEventListener('DOMContentLoaded', () => {
             let val = 1536;
             if (m === FR_MODE_SINE) {
                 val = Math.round(1536 / Math.sqrt(1 + Math.pow(f / 1500000, 2)));
+            } else if (m === FR_MODE_SINE_HS) {
+                // Flat placeholder at the Sine low-frequency loopback level.
+                // Like Direct ETS, do NOT model the expected HF roll-off here:
+                // until Sine HS loopback is calibrated, an ETS sweep should show
+                // the honest chain droop (PB5 π-filter fc ~15.9 MHz, aperture
+                // null near CLK/6), not hide it behind a synthetic curve.
+                val = 1536;
             } else if (m === FR_MODE_DIRECT || m === FR_MODE_DIRECT470 || m === FR_MODE_DIRECT8) {
+                // Flat placeholder also in the ETS range on purpose: until
+                // the ETS loopback is calibrated, an ETS sweep must show
+                // the honest aperture droop (falling toward the CLK/6 null),
+                // not a modelled sinc in the reference that can turn a
+                // non-ETS (old) firmware's clamped readings into a fake
+                // +40 dB rise. Calibrated ETS points replace this per point.
                 val = 2048;
             } else {
                 val = 2500;
@@ -220,7 +542,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function ensureDefaultRefs() {
-        const modes = [FR_MODE_SINE, FR_MODE_DIRECT, FR_MODE_DIRECT470, FR_MODE_DIRECT8, FR_MODE_DIODE];
+        const modes = [FR_MODE_SINE, FR_MODE_SINE_HS, FR_MODE_DIRECT, FR_MODE_DIRECT470, FR_MODE_DIRECT8, FR_MODE_DIODE];
         for (const m of modes) {
             const hasMode = state.ref.some(p => normalizeMode(p.mode) === m);
             if (!hasMode) {
@@ -231,11 +553,111 @@ document.addEventListener('DOMContentLoaded', () => {
         invalidateRefIndex();
     }
 
+    // Reuse the real loopback reference when the active slot has only default
+    // placeholders. Up to the realtime ceiling the hardware loopback is the
+    // same whether ETS is on or off, so the same clock's sibling slot is tried
+    // first. After a firmware reflash the board can boot at stock 84 MHz (OC
+    // token consumed) or the ETS toggle can be off while the only real
+    // calibration lives in another clock/ETS slot; borrowing that reference
+    // (within the current realtime ceiling) keeps a shorted probe at ~0 dB
+    // instead of the +1.7 dB default-reference offset. The UI flags the
+    // borrowed slot so a calibration for the current clock is still prompted.
+    function readRealRefs(profile) {
+        let raw = null;
+        try { raw = localStorage.getItem(frCalStorageKey(profile)); } catch (e) { return null; }
+        if (!raw) return null;
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch (e) { return null; }
+        if (!parsed || !Array.isArray(parsed.ref) || parsed.phaseRef !== 2) return null;
+        const byMode = {};
+        for (const p of parsed.ref) {
+            const m = normalizeMode(p.mode);
+            const f = p.freq >>> 0;
+            if (p.isDefault || !(p.value > 0) || p.value > 3000 || f <= 0 || f > FR_ETS_MAX_HZ || !isFinite(p.phase)) continue;
+            (byMode[m] || (byMode[m] = [])).push({ freq: f, value: p.value >>> 0, phase: p.phase });
+        }
+        return byMode;
+    }
+
+    function inheritRealCal() {
+        const isEts = (calProfile || '').slice(-4) === '_ets';
+        const base = frCalBaseProfile();
+        const bases = ['stock84', 'oc96', 'oc120'];
+        const candidates = [isEts ? base : base + '_ets']; // same clock / other ETS slot first
+        for (const b of bases) {
+            if (b === base) continue;
+            candidates.push(b + (isEts ? '_ets' : ''));
+            candidates.push(b + (isEts ? '' : '_ets'));
+        }
+        const realCeiling = frMaxFreqHz();
+        const sources = new Set();
+        let added = 0;
+        const modes = [FR_MODE_SINE, FR_MODE_SINE_HS, FR_MODE_DIRECT, FR_MODE_DIRECT470, FR_MODE_DIRECT8, FR_MODE_DIODE];
+        for (const m of modes) {
+            const cur = state.ref.filter(p => normalizeMode(p.mode) === m);
+            if (cur.some(p => !p.isDefault)) continue; // current slot already has real data
+            for (const prof of candidates) {
+                if (prof === calProfile) continue;
+                const byMode = readRealRefs(prof);
+                if (!byMode || !byMode[m] || byMode[m].length < 2) continue;
+                // Same clock: ETS sibling shares the realtime range as well as
+                // its own ETS points. Cross-clock: keep only realtime points,
+                // never borrow another clock's ETS aperture correction.
+                const limit = (isEts && prof.indexOf(base) === 0) ? FR_ETS_MAX_HZ : realCeiling;
+                const src = byMode[m].filter(p => p.freq <= limit);
+                if (src.length < 2) continue;
+                state.ref = state.ref.filter(p => normalizeMode(p.mode) !== m);
+                for (const p of src) state.ref.push({ freq: p.freq, mode: m, value: p.value, phase: p.phase, isDefault: false });
+                // Keep default placeholders only above the borrowed range
+                // (ETS-only region when a realtime calibration was reused).
+                const defs = getDefaultRef(m).filter(p => (p.freq >>> 0) > limit);
+                state.ref.push(...defs);
+                sources.add(prof);
+                added += src.length;
+                break;
+            }
+        }
+        if (added) {
+            calBorrowedFrom = Array.from(sources).join(', ');
+            invalidateRefIndex();
+            saveCal();
+        }
+        return added;
+    }
+
+    // Find profiles (other than the active one) that hold any real loopback
+    // calibration, so the UI can tell the user where their calibration went.
+    function otherCalibratedProfiles() {
+        const out = [];
+        const bases = ['stock84', 'oc96', 'oc120'];
+        for (const b of bases) {
+            for (const p of [b, b + '_ets']) {
+                if (p === calProfile) continue;
+                let raw = null;
+                try { raw = localStorage.getItem(frCalStorageKey(p)); } catch (e) { continue; }
+                if (!raw) continue;
+                try {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && Array.isArray(parsed.ref) && parsed.phaseRef === 2 &&
+                        parsed.ref.some(q => !q.isDefault && q.value > 0 && (q.freq >>> 0) > 0)) {
+                        out.push(p);
+                    }
+                } catch (e) { /* ignore */ }
+            }
+        }
+        return out;
+    }
+
     function loadCal() {
+        calBorrowedFrom = '';
         try {
-            const saved = localStorage.getItem(STORAGE_KEY);
+            let saved = localStorage.getItem(frCalStorageKey(calProfile));
+            // Migrate pre-split calibration: attribute it to stock only
+            // (the page-load default clock), never to OC.
+            if (!saved && calProfile === 'stock84') saved = localStorage.getItem(FR_CAL_LEGACY_KEY);
             if (saved) {
                 const parsed = JSON.parse(saved);
+                if (parsed.borrowedFrom) calBorrowedFrom = String(parsed.borrowedFrom);
                 if (parsed.zero) state.zero = parsed.zero;
                 if (Array.isArray(parsed.ref) && parsed.ref.length > 0) {
                     state.ref = parsed.ref.map(p => ({
@@ -265,14 +687,34 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (e) { /* ignore */ }
         ensureDefaultRefs();
+        // Regenerate stale synthetic defaults in place: a slot holding only
+        // placeholders (e.g. saved by an older host build — the early-ETS
+        // sinc-model defaults) must not keep them. Fresh defaults from the
+        // current build replace them; any real calibration point (non-
+        // default) leaves the slot untouched.
+        for (const m of [FR_MODE_SINE, FR_MODE_SINE_HS, FR_MODE_DIRECT, FR_MODE_DIRECT470, FR_MODE_DIRECT8, FR_MODE_DIODE]) {
+            const pts = state.ref.filter(p => normalizeMode(p.mode) === m);
+            if (pts.length > 0 && pts.every(p => p.isDefault)) {
+                state.ref = state.ref.filter(p => normalizeMode(p.mode) !== m);
+                state.ref.push(...getDefaultRef(m));
+            }
+        }
+        invalidateRefIndex();
+        inheritRealCal();
     }
 
     function saveCal() {
         try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            localStorage.setItem(frCalStorageKey(calProfile), JSON.stringify({
                 zero: state.zero,
                 ref: state.ref,
                 dut: state.dut,
+                // Phase convention revision: firmware >= sync-latency fix
+                // refers AC phase to drive phase 0. Older saved refs lack
+                // this field; their gain data is unchanged, phase should be
+                // re-measured because the old raw phase included the trigger delay.
+                phaseRef: 2,
+                borrowedFrom: calBorrowedFrom || undefined,
                 cal: {
                     fmin: state.calFmin || 0,
                     fmax: state.calFmax || 0,
@@ -281,6 +723,239 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }));
         } catch (e) { /* ignore */ }
+    }
+
+    // ------------------------------------------------------------------
+    // VNA: complex arithmetic, calibration storage and S-parameter math
+    // ------------------------------------------------------------------
+    function vnaStorageKey(profile, gen) { return 'mt_vna_cal_v1_' + profile + '_' + gen; }
+
+    function cAdd(a, b) { return { re: a.re + b.re, im: a.im + b.im }; }
+    function cSub(a, b) { return { re: a.re - b.re, im: a.im - b.im }; }
+    function cMul(a, b) { return { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }; }
+    function cDiv(a, b) {
+        const d = b.re * b.re + b.im * b.im;
+        if (!(d > 0)) return { re: 0, im: 0 };
+        return { re: (a.re * b.re + a.im * b.im) / d, im: (a.im * b.re - a.re * b.im) / d };
+    }
+    function cAbs(a) { return Math.hypot(a.re, a.im); }
+    function cArgDeg(a) { return Math.atan2(a.im, a.re) * 180 / Math.PI; }
+
+    // VSWR from S11 magnitude in dB: |Gamma| = 10^(S11_dB/20),
+    // SWR = (1 + |Gamma|) / (1 - |Gamma|). Returns Infinity for |Gamma| >= 1.
+    function vnaSwrFromDb(db) {
+        if (!isFinite(db)) return NaN;
+        const g = Math.pow(10, db / 20);
+        if (!isFinite(g)) return NaN;
+        if (g >= 1) return Infinity;
+        return (1 + g) / (1 - Math.max(0, g));
+    }
+    function vnaFormatSwr(swr) {
+        if (!isFinite(swr)) return '>999';
+        if (swr >= 100) return swr.toFixed(0);
+        if (swr >= 10) return swr.toFixed(1);
+        return swr.toFixed(2);
+    }
+
+    function vnaComplexFromResponse(resp) {
+        const mag = (resp.value >>> 0) / 1e6;
+        const ph = (resp.phase !== undefined && isFinite(resp.phase)) ? resp.phase * Math.PI / 180 : 0;
+        return { freq: resp.freq >>> 0, re: mag * Math.cos(ph), im: mag * Math.sin(ph) };
+    }
+
+    function vnaSanitizeList(list) {
+        if (!Array.isArray(list)) return [];
+        const out = [];
+        for (const p of list) {
+            if (!p || !isFinite(p.freq) || !isFinite(p.re) || !isFinite(p.im)) continue;
+            out.push({ freq: p.freq >>> 0, re: +p.re, im: +p.im });
+        }
+        out.sort((a, b) => a.freq - b.freq);
+        return out;
+    }
+
+    function loadVnaCal() {
+        vnaCal = { thru: [], open: [], short: [], load: [] };
+        const gen = vnaGenId();
+        try {
+            let saved = localStorage.getItem(vnaStorageKey(calProfile, gen));
+            // Backward compatibility: pre-generator VNA calibration was
+            // always measured with the PB5 sigma-delta Sine drive.
+            if (!saved && gen === 'sine') {
+                saved = localStorage.getItem('mt_vna_cal_v1_' + calProfile);
+            }
+            if (saved) {
+                const parsed = JSON.parse(saved);
+                vnaCal.thru = vnaSanitizeList(parsed.thru);
+                vnaCal.open = vnaSanitizeList(parsed.open);
+                vnaCal.short = vnaSanitizeList(parsed.short);
+                vnaCal.load = vnaSanitizeList(parsed.load);
+            }
+        } catch (e) { /* ignore */ }
+    }
+
+    function saveVnaCal() {
+        try {
+            localStorage.setItem(vnaStorageKey(calProfile, vnaGenId()), JSON.stringify({
+                thru: vnaCal.thru,
+                open: vnaCal.open,
+                short: vnaCal.short,
+                load: vnaCal.load
+            }));
+        } catch (e) { /* ignore */ }
+    }
+
+    function vnaCalReady(kind) {
+        return !!(vnaCal && Array.isArray(vnaCal[kind]) && vnaCal[kind].length > 0);
+    }
+
+    function vnaSolReady() {
+        return vnaCalReady('open') && vnaCalReady('short') && vnaCalReady('load');
+    }
+
+    // Linear interpolation of a sorted complex calibration list (Re/Im).
+    function vnaInterpComplex(kind, freq) {
+        const list = vnaCal && vnaCal[kind];
+        if (!list || list.length === 0) return null;
+        if (freq <= list[0].freq) return { re: list[0].re, im: list[0].im };
+        const last = list[list.length - 1];
+        if (freq >= last.freq) return { re: last.re, im: last.im };
+        let lo = 0, hi = list.length - 1;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (list[mid].freq <= freq) lo = mid; else hi = mid;
+        }
+        const a = list[lo], b = list[hi];
+        const t = (freq - a.freq) / Math.max(1, b.freq - a.freq);
+        return { re: a.re + t * (b.re - a.re), im: a.im + t * (b.im - a.im) };
+    }
+
+    function vnaCalStatusText() {
+        if (!state.vna) return '';
+        if (state.vnaType === 's11') {
+            const o = vnaCalReady('open') ? 'OK' : '--';
+            const s = vnaCalReady('short') ? 'OK' : '--';
+            const l = vnaCalReady('load') ? 'OK' : '--';
+            return `SOL: Open ${o}, Short ${s}, Load ${l}` + (vnaSolReady() ? ' (ready)' : ' (raw Gamma)');
+        }
+        return vnaCalReady('thru')
+            ? `THRU: OK (${vnaCal.thru.length} pts)`
+            : 'THRU: not calibrated (raw ratio)';
+    }
+
+    // S11 raw reflection from H = Vdut/Vref (series Rs, system Z0):
+    // Zx = Rs*H/(1-H)  =>  Gamma = ((Rs+Z0)*H - Z0) / ((Rs-Z0)*H + Z0)
+    function vnaGammaFromH(H, Rs, Z0) {
+        const num = cSub(cMul({ re: Rs + Z0, im: 0 }, H), { re: Z0, im: 0 });
+        const den = cAdd(cMul({ re: Rs - Z0, im: 0 }, H), { re: Z0, im: 0 });
+        return cDiv(num, den);
+    }
+
+    // 1-port SOL correction using measured Open/Short/Load raw Gammas.
+    function vnaApplySol(Gm, mO, mS, mL) {
+        const e00 = mL;
+        const X = cSub(mO, e00);
+        const Y = cSub(e00, mS);
+        const den11 = cAdd(X, Y);
+        if (cAbs(den11) < 1e-15) return Gm;
+        const e11 = cDiv(cSub(X, Y), den11);
+        const A = cMul(X, cSub({ re: 1, im: 0 }, e11));
+        const d = cSub(Gm, e00);
+        const cd = cAdd(cMul(e11, d), A);
+        if (cAbs(cd) < 1e-15) return Gm;
+        return cDiv(d, cd);
+    }
+
+    function computeVnaData() {
+        const out = [];
+        if (!state.dut || state.dut.length === 0) return out;
+        const Rs = (state.vnaRs > 0) ? state.vnaRs : 50;
+        const Z0 = (state.vnaZ0 > 0) ? state.vnaZ0 : 50;
+        const isDiodeGen = (normalizeMode(state.mode) === FR_MODE_DIODE);
+        const isS11 = !isDiodeGen && (state.vnaType === 's11');
+        const solReady = isS11 && vnaSolReady();
+        const thruReady = !isS11 && vnaCalReady('thru');
+
+        for (const d of state.dut) {
+            const m = normalizeMode(d.mode);
+            if (m !== FR_MODE_VNA) continue;
+            const raw = d.value >>> 0;
+            // S11: H = 0 is a valid perfect short (Gamma = -1); S21: H = 0
+            // means no transmission, so skip it instead of plotting -inf.
+            if (raw <= 0 && !isS11) continue;
+            const mag = raw / 1e6;
+            const phRad = ((d.phase !== undefined && isFinite(d.phase)) ? d.phase : 0) * Math.PI / 180;
+            const H = { re: mag * Math.cos(phRad), im: mag * Math.sin(phRad) };
+            const f = d.freq >>> 0;
+            let S;
+            let zr = null, zi = null;
+
+            if (!isS11) {
+                // S21: transmission ratio, normalized by THRU calibration.
+                S = H;
+                if (thruReady) {
+                    const T = vnaInterpComplex('thru', f);
+                    if (T && cAbs(T) > 1e-12) S = cDiv(H, T);
+                }
+            } else {
+                // S11: reflection coefficient from series-Rs voltage ratio.
+                let G = vnaGammaFromH(H, Rs, Z0);
+                if (solReady) {
+                    // Stored standards are raw H = Vdut/Vref, but the SOL
+                    // model works on measured Gammas: convert each standard
+                    // with the same Rs/Z0 transform as the DUT point.
+                    const hO = vnaInterpComplex('open', f);
+                    const hS = vnaInterpComplex('short', f);
+                    const hL = vnaInterpComplex('load', f);
+                    if (hO && hS && hL) {
+                        G = vnaApplySol(G, vnaGammaFromH(hO, Rs, Z0),
+                            vnaGammaFromH(hS, Rs, Z0), vnaGammaFromH(hL, Rs, Z0));
+                    }
+                }
+                S = G;
+                // Z = Z0 * (1 + Gamma) / (1 - Gamma)
+                const one = { re: 1, im: 0 };
+                const Z = cMul({ re: Z0, im: 0 }, cDiv(cAdd(one, G), cSub(one, G)));
+                zr = Z.re; zi = Z.im;
+            }
+
+            const absS = cAbs(S);
+            if (!(absS > 0) || !isFinite(absS)) continue;
+            const db = 20 * Math.log10(absS);
+            const deg = cArgDeg(S);
+            out.push({
+                freq: f,
+                mode: FR_MODE_VNA,
+                ref: 0,
+                dut: raw,
+                db: db,
+                rawPhase: deg,
+                phase: deg,
+                phaseUnwrapped: deg,
+                vnaType: isS11 ? 's11' : 's21',
+                zr: zr,
+                zi: zi
+            });
+        }
+
+        out.sort((a, b) => a.freq - b.freq);
+
+        // Unwrap phase across frequency, skipping invalid gaps.
+        let prev = null, offset = 0.0;
+        for (let i = 0; i < out.length; i++) {
+            const r = out[i];
+            if (prev === null) {
+                r.phaseUnwrapped = r.phase;
+            } else {
+                const cur = r.phase + offset;
+                const diff = cur - prev;
+                if (diff > 180.0) offset -= 360.0 * Math.round(diff / 360.0);
+                else if (diff < -180.0) offset += 360.0 * Math.round(-diff / 360.0);
+                r.phaseUnwrapped = r.phase + offset;
+            }
+            prev = r.phaseUnwrapped;
+        }
+        return out;
     }
 
     function setStatus(text, cls) {
@@ -302,6 +977,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (nm === FR_MODE_DIRECT470) return 'Direct';
         if (nm === FR_MODE_DIRECT) return 'Direct';
         if (nm === FR_MODE_SINE) return 'Sine';
+        if (nm === FR_MODE_SINE_HS) return 'Sine HS';
+        if (nm === FR_MODE_VNA) return 'VNA';
         return 'Diode';
     }
 
@@ -310,9 +987,19 @@ document.addEventListener('DOMContentLoaded', () => {
         state.inPin = FR_IN_PIN;
         state.fmin = Math.max(1, parseFreqString(inpFmin?.value, 20));
         state.mode = selMode ? selMode.value : 'sine';
+        if (selVnaType) state.vnaType = (selVnaType.value === 's11') ? 's11' : 's21';
+        if (inpVnaRs) {
+            const rs = parseFloat(inpVnaRs.value);
+            state.vnaRs = (isFinite(rs) && rs > 0) ? rs : 50;
+        }
+        if (inpVnaZ0) {
+            const z0 = parseFloat(inpVnaZ0.value);
+            state.vnaZ0 = (isFinite(z0) && z0 > 0) ? z0 : 50;
+        }
 
-        const maxAllowed = (state.mode === 'diode') ? 42000000 : 1000000;
-        let curFmax = parseFreqString(inpFmax?.value, 1000000);
+        state.ets = frEtsEnabled();
+        const maxAllowed = frActiveCeilingHz();
+        let curFmax = parseFreqString(inpFmax?.value, maxAllowed);
         if (curFmax > maxAllowed) curFmax = maxAllowed;
         state.fmax = Math.min(maxAllowed, Math.max(state.fmin, curFmax));
 
@@ -329,30 +1016,24 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function chooseMode(freq) {
+        if (state.vna) return FR_MODE_VNA;
         if (state.mode === 'direct8') return FR_MODE_DIRECT8;
         if (state.mode === 'direct470') return FR_MODE_DIRECT470;
         if (state.mode === 'direct') return FR_MODE_DIRECT;
         if (state.mode === 'sine') return FR_MODE_SINE;
+        if (state.mode === 'sinehs') return FR_MODE_SINE_HS;
         return FR_MODE_DIODE;
     }
 
-    // Pure Linear Point Generator (Exact uniform step)
+    // Uniform linear request snapped to real hardware frequencies. The helper
+    // keeps the full requested point count by adding other real timer
+    // frequencies where snapped targets collide at the high end.
     function buildPoints() {
         const fmin = Math.max(1, state.fmin);
         const fmax = Math.max(fmin, state.fmax);
         const n = Math.max(2, state.n);
-        if (fmax === fmin || n <= 1) return [fmin];
-
-        const pts = [];
-        const step = (fmax - fmin) / (n - 1);
-        for (let i = 0; i < n; i++) {
-            const f = Math.round(fmin + step * i);
-            if (pts.length === 0 || pts[pts.length - 1] !== f) {
-                pts.push(f);
-            }
-        }
-        if (pts[pts.length - 1] !== fmax) pts.push(fmax);
-        return pts;
+        if (fmax === fmin || n <= 1) return [snapForMode(fmin, chooseMode(fmin))];
+        return buildHardwarePoints(fmin, fmax, n, chooseMode(fmin));
     }
 
     function stopOtherInstruments() {
@@ -369,10 +1050,16 @@ document.addEventListener('DOMContentLoaded', () => {
         stopOtherInstruments();
         const limit = MT_FR_DIRECT_LIMIT_HZ;
         const over = (state.oversample !== undefined) ? (state.oversample >>> 0) : 16;
+        // Trailing bytes: legacy TP pair defaults (TP2->TP1), then the ETS
+        // opt-in flag (payload[9], absent on legacy hosts/firmware).
+        const ets = frEtsEnabled() ? 1 : 0;
+        // payload[10]: VNA drive generator = the FR mode selected while VNA
+        // is on (same generator/waveform/ceiling as FR). Ignored outside VNA.
+        const vnaGen = state.vna ? vnaGenMode() : FR_MODE_SINE;
         await microTester.sendCommand(CMD_FR_START, new Uint8Array([
             state.outPin, state.inPin,
             limit & 0xFF, (limit >> 8) & 0xFF, (limit >> 16) & 0xFF, (limit >> 24) & 0xFF,
-            over & 0xFF
+            over & 0xFF, 1, 0, ets, vnaGen
         ]));
     }
 
@@ -382,8 +1069,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // The firmware echoes the same value in PKT_FR_DATA, so calibration
         // and DUT points are keyed by this hardware frequency automatically.
         const nm = normalizeMode(mode);
-        if (freq > 0 && (nm === FR_MODE_DIRECT || nm === FR_MODE_DIRECT470 || nm === FR_MODE_DIRECT8 || nm === FR_MODE_DIODE)) {
-            freq = snapPwmFreq(freq);
+        if (freq > 0) {
+            freq = snapForMode(freq, nm);
         }
         if (!timeoutMs) {
             const overCount = Math.max(1, (state.oversample !== undefined) ? state.oversample : 16);
@@ -391,8 +1078,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (freq < 10) timeoutMs = Math.round(20000 * scale);
             else if (freq < 30) timeoutMs = Math.round(12000 * scale);
             else if (freq < 100) timeoutMs = Math.round(8000 * scale);
-            else if (mode === FR_MODE_SINE) timeoutMs = Math.round(5000 * scale);
+            else if (mode === FR_MODE_SINE || mode === FR_MODE_SINE_HS || mode === FR_MODE_VNA) timeoutMs = Math.round(5000 * scale);
             else timeoutMs = Math.round(4000 * scale);
+            // VNA takes two captures per point (Vref and Vdut).
+            if (normalizeMode(mode) === FR_MODE_VNA) timeoutMs = Math.round(timeoutMs * 2);
         }
         return new Promise((resolve, reject) => {
             pendingFreq = freq >>> 0;
@@ -416,11 +1105,17 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Live progressive sweep
+    // Live progressive sweep. In continuous mode the previous pass's
+    // points are kept and updated in place (matched by freq+mode) instead
+    // of being cleared, so the trace never blanks between passes; stale
+    // frequencies from a changed grid are pruned only after a fully
+    // measured pass.
     async function runSweep(points) {
-        state.dut = [];
+        const keepPrev = !!state.continuous;
+        if (!keepPrev) state.dut = [];
         render();
         if (window.MTLogger) window.MTLogger.log('fr:sweep', 'sweep start', points.length + ' points');
+        let measured = 0;
 
         for (let i = 0; i < points.length; i++) {
             if (!state.busy) break;
@@ -430,33 +1125,117 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 const resp = await requestPoint(f, mode);
                 if (!resp) break;
-                const pointMode = (resp.mode !== 0xFF && resp.mode !== undefined) ? resp.mode : mode;
-                state.dut.push({ 
-                    freq: resp.freq >>> 0, 
-                    mode: normalizeMode(pointMode), 
+                if (resp.mode === 0xFF) {
+                    // Firmware reports capture failure (mode 0xFF, value 0): skip the point instead of plotting a fake -66 dB null.
+                    if (window.MTLogger) window.MTLogger.warn('fr:point_fail', 'firmware capture failure, point skipped', { freq: f, mode });
+                    continue;
+                }
+                const pointMode = normalizeMode((resp.mode !== 0xFF && resp.mode !== undefined) ? resp.mode : mode);
+                const pt = {
+                    freq: resp.freq >>> 0,
+                    mode: pointMode,
                     value: resp.value >>> 0,
                     phase: (resp.phase !== undefined && isFinite(resp.phase)) ? resp.phase : 0.0
-                });
+                };
+                const exIdx = keepPrev ? state.dut.findIndex(p => (p.freq >>> 0) === pt.freq && normalizeMode(p.mode) === pt.mode) : -1;
+                if (exIdx >= 0) state.dut[exIdx] = pt;
+                else state.dut.push(pt);
+                measured++;
                 render();
             } catch (err) {
                 if (window.MTLogger) window.MTLogger.warn('fr:point_err', 'point failed', { f, err: err?.message || err });
                 if (!state.busy) break;
             }
         }
+        if (keepPrev && measured === points.length && points.length > 0) {
+            const keep = new Set(points.map(p => p >>> 0));
+            state.dut = state.dut.filter(p => keep.has(p.freq >>> 0));
+            state.dut.sort((a, b) => (a.freq >>> 0) - (b.freq >>> 0));
+        }
         return state.dut;
     }
 
     function setButtons() {
         const conn = !!(typeof microTester !== 'undefined' && microTester.device);
+        const vna = !!state.vna;
         if (btnSweep) btnSweep.disabled = state.busy;
         if (btnSweepPhase) btnSweepPhase.disabled = state.busy;
         if (btnSweepBode) btnSweepBode.disabled = state.busy;
-        if (btnCalibDiode) btnCalibDiode.disabled = state.busy;
-        if (btnCalibDirect) btnCalibDirect.disabled = state.busy;
-        if (btnCalibDirect470) btnCalibDirect470.disabled = state.busy;
-        if (btnCalibDirect8) btnCalibDirect8.disabled = state.busy;
-        if (btnCalibSine) btnCalibSine.disabled = state.busy;
+        if (btnCalibOpen) btnCalibOpen.disabled = state.busy || vna;
+        if (btnCalibOpenFr) btnCalibOpenFr.disabled = state.busy || vna;
+        if (btnCalibReset) btnCalibReset.style.pointerEvents = (state.busy || vna) ? 'none' : '';
+        if (btnVnaCalThru) btnVnaCalThru.disabled = state.busy || !vna;
+        if (btnVnaCalOpen) btnVnaCalOpen.disabled = state.busy || !vna;
+        if (btnVnaCalShort) btnVnaCalShort.disabled = state.busy || !vna;
+        if (btnVnaCalLoad) btnVnaCalLoad.disabled = state.busy || !vna;
+        if (btnVnaCalClear) btnVnaCalClear.disabled = state.busy || !vna;
+        // In VNA mode the same dropdown selects the FR generator that
+        // drives the VNA fixture, so it stays enabled in both modes.
+        if (selMode) selMode.disabled = state.busy;
+        if (chkVna) chkVna.disabled = state.busy;
         if (btnStop) btnStop.disabled = !state.busy;
+    }
+
+    // Update FR <-> VNA panel chrome (VNA config card, labels, legends, hints).
+    function updateVnaUi() {
+        const on = !!state.vna;
+        if (cardFrVna) cardFrVna.style.display = on ? '' : 'none';
+        // The mode dropdown stays active in VNA mode: it selects the same
+        // generator choice as FR (and its ceiling / snapping / wiring).
+        if (selMode) selMode.disabled = state.busy;
+
+        if (btnSweep) {
+            btnSweep.textContent = on ? 'VNA Magnitude' : 'Gain Sweep';
+            btnSweep.title = on ? 'VNA sweep: magnitude (dB)' : 'Sweep Magnitude';
+        }
+        if (btnSweepPhase) {
+            btnSweepPhase.textContent = on ? 'VNA Phase' : 'Phase Sweep';
+            btnSweepPhase.title = on ? 'VNA sweep: phase (deg)' : 'Sweep Phase';
+        }
+        if (btnSweepBode) {
+            btnSweepBode.textContent = on ? 'VNA Bode (Both)' : 'Bode (Both)';
+            btnSweepBode.title = on ? 'VNA sweep: magnitude and phase' : 'Sweep Both Gain and Phase (Bode)';
+        }
+        if (btnViewGain) btnViewGain.textContent = on ? 'Mag' : 'Gain';
+        if (btnViewPhase) btnViewPhase.textContent = 'Phase';
+        if (btnViewBoth) btnViewBoth.textContent = 'Bode';
+
+        if (on) {
+            const gen = vnaGenMode();
+            const isDiodeGen = (gen === FR_MODE_DIODE);
+            if (selVnaType) {
+                const s11opt = selVnaType.querySelector('option[value="s11"]');
+                if (s11opt) s11opt.disabled = isDiodeGen;
+                if (isDiodeGen && state.vnaType === 's11') {
+                    state.vnaType = 's21';
+                    selVnaType.value = 's21';
+                }
+            }
+            const isS11 = !isDiodeGen && (state.vnaType === 's11');
+            if (fldVnaRs) fldVnaRs.style.display = isS11 ? '' : 'none';
+            if (btnVnaCalThru) btnVnaCalThru.style.display = isS11 ? 'none' : '';
+            for (const b of [btnVnaCalOpen, btnVnaCalShort, btnVnaCalLoad]) {
+                if (b) b.style.display = isS11 ? '' : 'none';
+            }
+            if (btnVnaCalClear) btnVnaCalClear.style.display = '';
+            if (lblVnaHint) {
+                const drive = vnaDrivePin();
+                if (isDiodeGen) {
+                    lblVnaHint.innerHTML = '<strong>Diode generator (scalar):</strong> PA8 meander -&gt; diode detector -&gt; PB0; PA7 is not used. Only S21 magnitude with THRU calibration is meaningful (detector level relative to THRU); phase and S11 need a vector generator such as Sine or Direct.';
+                } else if (isS11) {
+                    lblVnaHint.innerHTML = `<strong>S11 (series Rs):</strong> ${drive} -&gt; Rs -&gt; DUT node; connect <strong>PA7/TP1 = Vref</strong> at the source side of Rs and <strong>PB0 = Vdut</strong> at the DUT node, DUT to GND. Calibrate with Open, Short and Load (Z0) at the DUT plane; use short leads (DC-block if needed). The dB trace is S11 = 20*log10(|Gamma|); hover it to read <strong>SWR = (1+|Gamma|)/(1-|Gamma|)</strong> alongside Z and phase.`;
+                } else {
+                    lblVnaHint.innerHTML = `<strong>S21 (THRU):</strong> ${drive} -&gt; DUT input; connect <strong>PA7/TP1 = Vref</strong> at the DUT input and <strong>PB0 = Vdut</strong> at the DUT output (50 Ohm load to GND). Calibrate THRU with the DUT replaced by a wire.`;
+                }
+            }
+            if (lblVnaCalStatus) {
+                lblVnaCalStatus.textContent = vnaCalStatusText();
+                lblVnaCalStatus.style.color = (isS11 ? vnaSolReady() : vnaCalReady('thru')) ? '#4ade80' : '#f59e0b';
+            }
+        } else if (lblVnaCalStatus) {
+            lblVnaCalStatus.textContent = '';
+        }
+        if (typeof setViewMode === 'function') setViewMode(state.viewMode);
     }
 
     function stopSweep() {
@@ -539,6 +1318,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function computeDb() {
+        if (state.vna) return computeVnaData();
         const DB_LOG10 = 20 / Math.LN10;
         const results = [];
         if (!state.dut || state.dut.length === 0) return results;
@@ -551,6 +1331,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         for (const d of state.dut) {
             const m = normalizeMode(d.mode);
+            if (m === FR_MODE_VNA) continue;
             const z = (m === FR_MODE_DIODE) ? (state.zero.diode || 0) : 0;
             const rawV = (d.value >>> 0);
             const dutSig = Math.max(1, (m === FR_MODE_DIODE) ? (rawV - z) : rawV);
@@ -649,13 +1430,46 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!rangeEl) return;
         parseConfig();
         const overStr = (state.oversample === 0) ? '1x' : `${state.oversample}x`;
-        let measuredStr = '';
+        if (state.vna) {
+            const isDiodeGen = (vnaGenMode() === FR_MODE_DIODE);
+            const vtype = (!isDiodeGen && state.vnaType === 's11') ? 'S11' : 'S21';
+            const etsStrV = (state.ets && frCeilingHzForMode(vnaGenMode()) > frMaxFreqHz()) ? ' · ETS' : '';
+            rangeEl.innerText = `${vtype} · ${fmtHz(state.fmin)}–${fmtHz(state.fmax)} · ${buildPoints().length} pts · ${overStr}${etsStrV} · ${vnaCalStatusText()}`;
+            rangeEl.title = `VNA ${vtype} [${vnaGenLabel()}] · Range: ${fmtHz(state.fmin)} - ${fmtHz(state.fmax)} · ${buildPoints().length} pts (${overStr} oversample)${etsStrV} · Measured: ${state.dut ? state.dut.length : 0} pts · ${vnaCalStatusText()}`;
+            return;
+        }
+        const nm = normalizeMode(state.mode);
+        const refPts = state.ref.filter(p => normalizeMode(p.mode) === nm);
+        const refIsDefault = refPts.length > 0 && refPts.every(p => p.isDefault);
+        const realCeil = frMaxFreqHz();
+        const refHiPts = refPts.filter(p => (p.freq >>> 0) > realCeil);
+        const refHiDefault = refHiPts.length > 0 && refHiPts.every(p => p.isDefault);
+        const parts = [`${fmtHz(state.fmin)}–${fmtHz(state.fmax)}`, `${buildPoints().length} pts`, overStr];
+        let titleExtra = '';
+        if (state.ets && state.fmax > realCeil) {
+            const modeLabel = (nm === FR_MODE_SINE_HS) ? 'Sine HS' : 'Direct';
+            if (refIsDefault || refHiDefault) {
+                parts.push('ETS: calibrate loopback');
+                titleExtra = `ETS is ON, but the reference above ${fmtHz(realCeil)} is still the factory default: calibrate ${modeLabel} loopback with ETS ON.`;
+            } else {
+                parts.push('ETS');
+            }
+        }
+        if (refIsDefault) {
+            const others = otherCalibratedProfiles();
+            parts.push(others.length ? `UNCALIBRATED (cal in ${others.join('/')})` : 'UNCALIBRATED');
+            titleExtra = `Uncalibrated for ${frCalClockLabel()}: factory default reference active` +
+                (others.length ? `; a real calibration exists in ${others.join(', ')}` : '; calibrate loopback');
+        } else if (calBorrowedFrom && !(state.ets && refHiDefault)) {
+            titleExtra = `Reference borrowed from ${calBorrowedFrom} — recalibrate loopback for ${frCalClockLabel()}`;
+        }
         if (state.dut && state.dut.length > 0) {
             const gainPts = state.dut.filter(p => p.value !== undefined).length;
             const phasePts = state.dut.filter(p => p.phase !== undefined && isFinite(p.phase)).length;
-            measuredStr = ` · Measured: Gain ${gainPts} pts, Phase ${phasePts} pts`;
+            parts.push(`${gainPts}/${phasePts} meas`);
         }
-        rangeEl.innerText = `Range: ${fmtHz(state.fmin)} → ${fmtHz(state.fmax)} · ${state.n} pts (${overStr} oversample)${measuredStr}`;
+        rangeEl.innerText = parts.join(' · ');
+        rangeEl.title = titleExtra || rangeEl.innerText;
     }
 
     function resizeCanvas() {
@@ -911,7 +1725,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 // Cutoff frequency detection & line
-                if (chkShowFc && chkShowFc.checked) {
+                if (chkShowFc && chkShowFc.checked && !state.vna) {
                     let maxDb = -Infinity;
                     for (const p of sortedData) {
                         if (p.db > maxDb) maxDb = p.db;
@@ -1009,11 +1823,14 @@ document.addEventListener('DOMContentLoaded', () => {
             ctx.fillStyle = '#38bdf8';
             ctx.font = 'bold 12px JetBrains Mono, monospace';
             ctx.textAlign = 'center';
-            const titleStr = isPhaseOnly ? 'Phase Response' : (isBoth ? 'Bode Plot (Gain & Phase)' : 'Frequency Response');
+            const vnaBase = (state.vnaType === 's11') ? 'VNA S11' : 'VNA S21';
+            const titleStr = state.vna
+                ? (isPhaseOnly ? `${vnaBase} (Phase)` : (isBoth ? `${vnaBase} (Magnitude & Phase)` : `${vnaBase} (Magnitude)`))
+                : (isPhaseOnly ? 'Phase Response' : (isBoth ? 'Bode Plot (Gain & Phase)' : 'Frequency Response'));
             ctx.fillText(`${titleStr} · Planned ${fmtHz(fmin)} → ${fmtHz(fmax)}`, padL + plotW / 2, boxY + 22);
 
-            const genPin = (state.mode === 'sine') ? 'PB5 (DAC)' : ((state.mode === 'direct' || state.mode === 'direct470') ? 'TP2 (PA6 PWM)' : 'PA8 (PWM Meander)');
-            const sensePin = (state.mode === 'direct' || state.mode === 'direct470') ? 'TP1 (PA7 ADC)' : 'PB0 (ADC)';
+            const genPin = state.vna ? `${vnaDrivePin()} -> fixture (PA7 = Vref)` : ((state.mode === 'sine' || state.mode === 'sinehs') ? 'PB5 (DAC)' : ((state.mode === 'direct' || state.mode === 'direct470') ? 'TP2 (PA6 PWM)' : 'PA8 (PWM Meander)'));
+            const sensePin = state.vna ? ((vnaGenMode() === FR_MODE_DIODE) ? 'PB0 = detector (scalar)' : 'PB0 = Vdut') : ((state.mode === 'direct' || state.mode === 'direct470') ? 'TP1 (PA7 ADC)' : 'PB0 (ADC)');
             ctx.fillStyle = '#94a3b8';
             ctx.font = '11px JetBrains Mono, monospace';
             ctx.fillText(`Connect DUT to ${genPin} & ${sensePin} · Click Sweep`, padL + plotW / 2, boxY + 42);
@@ -1053,7 +1870,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 const pStr = isFinite(pv) ? `${pv >= 0 ? '+' : ''}${pv.toFixed(1)}°` : '--°';
                 const gStr = `${dbNum >= 0 ? '+' : ''}${(isFinite(dbNum) ? dbNum : 0).toFixed(1)} dB`;
                 const fStr = fmtHz(Number(hoverPoint.freq) || 0);
-                if (isPhaseOnly) {
+                if (state.vna) {
+                    const isS11h = (hoverPoint.vnaType === 's11');
+                    const label = isS11h ? 'S11' : 'S21';
+                    if (!isPhaseOnly) {
+                        if (isS11h && isFinite(hoverPoint.zr) && isFinite(hoverPoint.zi)) {
+                            const zs = `${hoverPoint.zr.toFixed(1)}${hoverPoint.zi >= 0 ? '+' : '-'}j${Math.abs(hoverPoint.zi).toFixed(1)}`;
+                            const swrStr = vnaFormatSwr(vnaSwrFromDb(dbNum));
+                            tipText = `${fStr} - ${label} ${gStr} | SWR ${swrStr} | Z ${zs} Ohm` + (isBoth ? ` | Ph ${pStr}` : '');
+                        } else if (isS11h) {
+                            const swrStr = vnaFormatSwr(vnaSwrFromDb(dbNum));
+                            tipText = `${fStr} - ${label} ${gStr} | SWR ${swrStr}` + (isBoth ? ` | Phase ${pStr}` : '');
+                        } else {
+                            tipText = `${fStr} - ${label} ${gStr}` + (isBoth ? ` | Phase ${pStr}` : '');
+                        }
+                    } else {
+                        tipText = `${fStr} - ${label} Phase: ${pStr}`;
+                    }
+                } else if (isPhaseOnly) {
                     tipText = `${fStr} · Phase: ${pStr}`;
                 } else if (isBoth) {
                     tipText = `${fStr} · Gain: ${gStr} | Phase: ${pStr}`;
@@ -1137,23 +1971,30 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function frGetMaxTurns() {
-        return (selMode && selMode.value === 'diode') ? 6.0 : 5.0;
+        return 6.0; // top turn covers 1 MHz..max (42 MHz Diode, 1.4/1.6 MHz others)
+    }
+
+    function frActiveCeilingHz() {
+        // VNA mode reuses the FR generator selected in the mode dropdown, so
+        // its ceiling follows that generator (Sine = realtime, Sine HS /
+        // Direct modes = ETS opt-in 15 MHz, Diode = 42 MHz).
+        return frCeilingHzForMode(state.vna ? state.mode : (selMode ? selMode.value : 'direct'));
     }
 
     function frFreqToTurns(freq) {
-        const maxTurns = frGetMaxTurns();
-        const maxFreq = (maxTurns >= 6.0) ? 42000000 : 1000000;
+        const maxFreq = frActiveCeilingHz();
         freq = Math.max(1, Math.min(maxFreq, freq));
         if (freq <= 100)      return (freq - 1) / 99;
         if (freq <= 1000)     return 1 + (freq - 100) / 900;
         if (freq <= 10000)    return 2 + (freq - 1000) / 9000;
         if (freq <= 100000)   return 3 + (freq - 10000) / 90000;
         if (freq <= 1000000)  return 4 + (freq - 100000) / 900000;
-        return 5 + (freq - 1000000) / 41000000;
+        return 5 + (freq - 1000000) / (maxFreq - 1000000);
     }
 
     function frTurnsToFreq(turns) {
         const maxTurns = frGetMaxTurns();
+        const maxFreq = frActiveCeilingHz();
         turns = Math.max(0, Math.min(maxTurns, turns));
         let f;
         if (turns <= 1)      f = 1 + turns * 99;
@@ -1161,7 +2002,7 @@ document.addEventListener('DOMContentLoaded', () => {
         else if (turns <= 3) f = 1000 + (turns - 2) * 9000;
         else if (turns <= 4) f = 10000 + (turns - 3) * 90000;
         else if (turns <= 5) f = 100000 + (turns - 4) * 900000;
-        else                 f = 1000000 + (turns - 5) * 41000000;
+        else                 f = 1000000 + (turns - 5) * (maxFreq - 1000000);
         return Math.round(f);
     }
 
@@ -1228,7 +2069,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         function clampValue(v) {
-            const maxAllowed = (selMode && selMode.value === 'diode') ? 42000000 : 1000000;
+            const maxAllowed = frActiveCeilingHz();
             if (isMin) {
                 const other = parseFreqString(inpFmax?.value, maxAllowed);
                 return Math.max(1, Math.min(v, other));
@@ -1252,7 +2093,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function handleStart(e) {
             isDragging = true;
-            const currentFreq = parseFreqString(input.value, isMin ? 20 : 1000000);
+            const currentFreq = parseFreqString(input.value, isMin ? 20 : frMaxFreqHz());
             dragTurns = frFreqToTurns(currentFreq);
 
             const rect = knob.getBoundingClientRect();
@@ -1300,7 +2141,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         function applyWheel(e) {
             e.preventDefault();
-            const cur = parseFreqString(input.value, isMin ? 20 : 1000000);
+            const cur = parseFreqString(input.value, isMin ? 20 : frMaxFreqHz());
             const dir = e.deltaY < 0 ? 1 : -1;
             const count = e.shiftKey ? 5 : 1;
             let next = cur;
@@ -1344,23 +2185,23 @@ document.addEventListener('DOMContentLoaded', () => {
                 input.blur();
             } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                const cur = parseFreqString(input.value, isMin ? 20 : 1000000);
+                const cur = parseFreqString(input.value, isMin ? 20 : frMaxFreqHz());
                 const step = frCoarseStep(cur);
                 commitValue(cur + (e.shiftKey ? step * 5 : step), true);
             } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                const cur = parseFreqString(input.value, isMin ? 20 : 1000000);
+                const cur = parseFreqString(input.value, isMin ? 20 : frMaxFreqHz());
                 const step = frCoarseStep(cur);
                 commitValue(Math.max(1, cur - (e.shiftKey ? step * 5 : step)), true);
             }
         });
 
-        const initialVal = parseFreqString(input.value, isMin ? 20 : 1000000);
+        const initialVal = parseFreqString(input.value, isMin ? 20 : frMaxFreqHz());
         updateKnobUI(initialVal);
 
         return {
             sync: () => {
-                const cur = parseFreqString(input.value, isMin ? 20 : 1000000);
+                const cur = parseFreqString(input.value, isMin ? 20 : frMaxFreqHz());
                 const clamped = clampValue(cur);
                 input.value = clamped;
                 updateKnobUI(clamped);
@@ -1471,7 +2312,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (selMode) {
         selMode.addEventListener('change', () => {
+            // In VNA mode this dropdown selects the generator: flush the
+            // previous generator's VNA calibration slot, reload the new one
+            // and drop the trace (a different drive invalidates H data).
+            const wasVna = state.vna && !state.busy;
+            if (wasVna) saveVnaCal();
             parseConfig();
+            if (wasVna) {
+                loadVnaCal();
+                state.dut = [];
+                resetGraphView();
+                updateVnaUi();
+                updateFrBadge();
+                setStatus(`VNA generator: ${vnaGenLabel()} - ${vnaCalStatusText()}`, '');
+            }
             if (frKnobFmin) frKnobFmin.sync();
             if (frKnobFmax) frKnobFmax.sync();
             render();
@@ -1498,17 +2352,161 @@ document.addEventListener('DOMContentLoaded', () => {
         chkShowFc.addEventListener('change', render);
     }
 
+    // Continuous-sweep checkbox (FR Configuration): when checked, the
+    // Gain/Phase/Bode sweep buttons loop passes until Stop/disconnect;
+    // unchecking mid-run ends after the current pass. Persisted.
+    if (chkContinuous) {
+        try { chkContinuous.checked = localStorage.getItem('microtester_fr_continuous') === 'true'; } catch (e) { /* ignore */ }
+        chkContinuous.addEventListener('change', () => {
+            try { localStorage.setItem('microtester_fr_continuous', chkContinuous.checked ? 'true' : 'false'); } catch (e) { /* ignore */ }
+        });
+    }
+
+    // ETS HF toggle (Settings panel, Frequency Response section): extends
+    // the Direct sweep and Sine HS ceilings to 15 MHz requested (Direct via
+    // firmware phase-binned ETS, Sine HS via aliased Goertzel), and selects
+    // the separate '_ets' calibration profile. Persisted like Continuous.
+    // Toggling flushes the current calibration slot under its own key and
+    // loads the other slot (same dance as a clock change); a mid-sweep
+    // toggle only takes effect from the next sweep/profile load. Turning
+    // ETS on does NOT recalibrate by itself: the loopback calibration must
+    // be re-run with ETS on so the reference covers the ETS range.
+    if (chkEts) {
+        try { chkEts.checked = localStorage.getItem('microtester_fr_ets') === 'true'; } catch (e) { /* ignore */ }
+        calProfile = frCalProfile(); // slot now matches the restored ETS state
+        if (chkEts.checked) {
+            if (frKnobFmin) frKnobFmin.sync();
+            if (frKnobFmax) frKnobFmax.sync();
+        }
+        chkEts.addEventListener('change', () => {
+            try { localStorage.setItem('microtester_fr_ets', chkEts.checked ? 'true' : 'false'); } catch (e) { /* ignore */ }
+            const newProfile = frCalProfile();
+            if (newProfile !== calProfile && !state.busy && !state.sweeping) {
+                saveCal(); // flush the profile the visible state belongs to
+                saveVnaCal();
+                calProfile = newProfile;
+                state.zero = { diode: 0, direct: 0 };
+                state.ref = [];
+                state.dut = [];
+                state.calFmin = 0; state.calFmax = 0; state.calN = 0; state.calMode = '';
+                loadCal();
+                loadVnaCal();
+            }
+            parseConfig();
+            if (frKnobFmin) frKnobFmin.sync();
+            if (frKnobFmax) frKnobFmax.sync();
+            updateFrBadge();
+            updateVnaUi();
+            if (chkEts.checked) {
+                setStatus(`ETS HF on (Direct & Sine HS ≤15 MHz, cal: ${frCalClockLabel()}) — recalibrate loopback with ETS on`, 'active');
+            } else {
+                setStatus('ETS HF off', '');
+            }
+            render();
+        });
+    }
+
+    // VNA toggle (FR <-> VNA) and VNA config persistence. Restored before the
+    // initial parseConfig/render at the bottom so the panel opens in the last
+    // used mode.
+    if (chkVna) {
+        try { chkVna.checked = localStorage.getItem('microtester_fr_vna') === 'true'; } catch (e) { /* ignore */ }
+        state.vna = !!chkVna.checked;
+        chkVna.addEventListener('change', () => {
+            if (state.busy) { chkVna.checked = state.vna; return; }
+            state.vna = !!chkVna.checked;
+            try { localStorage.setItem('microtester_fr_vna', state.vna ? 'true' : 'false'); } catch (e) { /* ignore */ }
+            state.dut = [];
+            resetGraphView();
+            parseConfig();
+            if (state.vna) loadVnaCal();
+            if (frKnobFmin) frKnobFmin.sync();
+            if (frKnobFmax) frKnobFmax.sync();
+            updateVnaUi();
+            setButtons();
+            updateFrBadge();
+            render();
+            if (state.vna) {
+                const isS11 = (state.vnaType === 's11');
+                setStatus(`VNA ${isS11 ? 'S11' : 'S21'} mode - ${vnaCalStatusText()}`, '');
+            } else {
+                setStatus('Frequency Response mode', '');
+            }
+        });
+    }
+    if (selVnaType) {
+        try {
+            const t = localStorage.getItem('microtester_vna_type');
+            if (t === 's11' || t === 's21') selVnaType.value = t;
+        } catch (e) { /* ignore */ }
+        state.vnaType = (selVnaType.value === 's11') ? 's11' : 's21';
+        selVnaType.addEventListener('change', () => {
+            state.vnaType = (selVnaType.value === 's11') ? 's11' : 's21';
+            if (state.vna && vnaGenMode() === FR_MODE_DIODE) {
+                state.vnaType = 's21';
+                selVnaType.value = 's21';
+            }
+            try { localStorage.setItem('microtester_vna_type', state.vnaType); } catch (e) { /* ignore */ }
+            parseConfig();
+            updateVnaUi();
+            render();
+        });
+    }
+    if (inpVnaRs) {
+        try {
+            const rs = parseFloat(localStorage.getItem('microtester_vna_rs'));
+            if (isFinite(rs) && rs > 0) inpVnaRs.value = String(rs);
+        } catch (e) { /* ignore */ }
+    }
+    if (inpVnaZ0) {
+        try {
+            const z0 = parseFloat(localStorage.getItem('microtester_vna_z0'));
+            if (isFinite(z0) && z0 > 0) inpVnaZ0.value = String(z0);
+        } catch (e) { /* ignore */ }
+    }
+    const onVnaParamInput = () => {
+        parseConfig();
+        try {
+            localStorage.setItem('microtester_vna_rs', String(state.vnaRs));
+            localStorage.setItem('microtester_vna_z0', String(state.vnaZ0));
+        } catch (e) { /* ignore */ }
+        render();
+    };
+    if (inpVnaRs) {
+        inpVnaRs.addEventListener('input', onVnaParamInput);
+        inpVnaRs.addEventListener('change', onVnaParamInput);
+    }
+    if (inpVnaZ0) {
+        inpVnaZ0.addEventListener('input', onVnaParamInput);
+        inpVnaZ0.addEventListener('change', onVnaParamInput);
+    }
+    if (btnVnaCalThru) btnVnaCalThru.addEventListener('click', () => runVnaCalibration('thru'));
+    if (btnVnaCalOpen) btnVnaCalOpen.addEventListener('click', () => runVnaCalibration('open'));
+    if (btnVnaCalShort) btnVnaCalShort.addEventListener('click', () => runVnaCalibration('short'));
+    if (btnVnaCalLoad) btnVnaCalLoad.addEventListener('click', () => runVnaCalibration('load'));
+    if (btnVnaCalClear) {
+        btnVnaCalClear.addEventListener('click', () => {
+            if (state.busy) return;
+            vnaCal = { thru: [], open: [], short: [], load: [] };
+            saveVnaCal();
+            updateVnaUi();
+            render();
+            setStatus(`VNA calibration cleared (${frCalClockLabel()})`, '');
+        });
+    }
+
     // Quick presets wiring
     document.querySelectorAll('.fr-preset-btn').forEach((b) => {
         b.addEventListener('click', () => {
-            if (b.dataset.mode && selMode) {
+            if (b.dataset.mode && selMode && !state.vna) {
                 selMode.value = b.dataset.mode;
             }
             if (b.dataset.fmin && inpFmin) {
                 inpFmin.value = b.dataset.fmin;
             }
             if (b.dataset.fmax && inpFmax) {
-                inpFmax.value = b.dataset.fmax;
+                const presetMode = state.vna ? 'vna' : (b.dataset.mode || (selMode ? selMode.value : 'direct'));
+                inpFmax.value = (b.dataset.fmax === 'max') ? String(frCeilingHzForMode(presetMode)) : b.dataset.fmax;
             }
             parseConfig();
             if (frKnobFmin) frKnobFmin.sync();
@@ -1523,9 +2521,9 @@ document.addEventListener('DOMContentLoaded', () => {
             frCalibZeroVal.innerText = (state.zero.diode > 0) ? state.zero.diode : '0';
         }
         if (frCalibRefVal) {
-            const cntGain = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIRECT470]: 0, [FR_MODE_DIRECT8]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0 };
-            const cntPhase = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIRECT470]: 0, [FR_MODE_DIRECT8]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0 };
-            const isDef = { [FR_MODE_DIRECT]: true, [FR_MODE_DIRECT470]: true, [FR_MODE_DIRECT8]: true, [FR_MODE_DIODE]: true, [FR_MODE_SINE]: true };
+            const cntGain = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIRECT470]: 0, [FR_MODE_DIRECT8]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0, [FR_MODE_SINE_HS]: 0 };
+            const cntPhase = { [FR_MODE_DIRECT]: 0, [FR_MODE_DIRECT470]: 0, [FR_MODE_DIRECT8]: 0, [FR_MODE_DIODE]: 0, [FR_MODE_SINE]: 0, [FR_MODE_SINE_HS]: 0 };
+            const isDef = { [FR_MODE_DIRECT]: true, [FR_MODE_DIRECT470]: true, [FR_MODE_DIRECT8]: true, [FR_MODE_DIODE]: true, [FR_MODE_SINE]: true, [FR_MODE_SINE_HS]: true };
             for (const p of state.ref) {
                 const m = normalizeMode(p.mode);
                 if (p.value !== undefined) cntGain[m] = (cntGain[m] || 0) + 1;
@@ -1533,6 +2531,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!p.isDefault) isDef[m] = false;
             }
             frCalibRefVal.innerText = `Sine: Gain ${cntGain[FR_MODE_SINE]} / Phase ${cntPhase[FR_MODE_SINE]} pts (${isDef[FR_MODE_SINE] ? 'Def' : 'Cal'})`
+                + ` | Sine HS: Gain ${cntGain[FR_MODE_SINE_HS]} / Phase ${cntPhase[FR_MODE_SINE_HS]} pts (${isDef[FR_MODE_SINE_HS] ? 'Def' : 'Cal'})`
                 + ` | Direct: Gain ${cntGain[FR_MODE_DIRECT]} / Phase ${cntPhase[FR_MODE_DIRECT]} pts (${isDef[FR_MODE_DIRECT] ? 'Def' : 'Cal'})`
                 + ` | Direct470: Gain ${cntGain[FR_MODE_DIRECT470]} / Phase ${cntPhase[FR_MODE_DIRECT470]} pts (${isDef[FR_MODE_DIRECT470] ? 'Def' : 'Cal'})`
                 + ` | Direct8: Gain ${cntGain[FR_MODE_DIRECT8]} / Phase ${cntPhase[FR_MODE_DIRECT8]} pts (${isDef[FR_MODE_DIRECT8] ? 'Def' : 'Cal'})`
@@ -1542,9 +2541,23 @@ document.addEventListener('DOMContentLoaded', () => {
             const curM = chooseMode(state.fmin);
             const ready = refReadyFor(curM);
             const curIsDef = state.ref.filter(p => normalizeMode(p.mode) === curM).every(p => p.isDefault);
-            frCalibStatus.title = ready ? (curIsDef ? 'Universal default reference active' : 'Universal calibration stored') : 'FR calibration not done';
+            frCalibStatus.title = (ready ? (curIsDef ? 'Universal default reference active' : 'Universal calibration stored') : 'FR calibration not done')
+                + ' · cal profile: ' + frCalClockLabel();
             frCalibStatus.style.background = ready ? (curIsDef ? 'rgba(56, 189, 248, 0.15)' : 'rgba(34, 197, 94, 0.12)') : 'rgba(239, 68, 68, 0.15)';
             frCalibStatus.style.border = ready ? (curIsDef ? '1px solid rgba(56, 189, 248, 0.3)' : '1px solid rgba(34, 197, 94, 0.4)') : '1px solid rgba(239, 68, 68, 0.3)';
+        }
+        if (frCalibEtsBadge) {
+            const ets = frEtsEnabled();
+            frCalibEtsBadge.innerText = ets ? 'ETS ON' : 'ETS OFF';
+            frCalibEtsBadge.style.background = ets ? 'rgba(34, 197, 94, 0.15)' : 'rgba(245, 158, 11, 0.15)';
+            frCalibEtsBadge.style.color = ets ? '#4ade80' : '#fbbf24';
+            frCalibEtsBadge.style.border = ets ? '1px solid rgba(34, 197, 94, 0.4)' : '1px solid rgba(245, 158, 11, 0.35)';
+            frCalibEtsBadge.title = ets
+                ? `ETS HF ON — Direct / Sine HS calibrate up to ${fmtHz(FR_ETS_MAX_HZ)}`
+                : `ETS HF OFF — realtime ceiling ${fmtHz(frMaxFreqHz())}`;
+        }
+        if (modalFr && modalFr.classList.contains('active') && frCalMenuPane && frCalMenuPane.style.display !== 'none') {
+            refreshFrCalMenu();
         }
     }
 
@@ -1555,17 +2568,139 @@ document.addEventListener('DOMContentLoaded', () => {
         return !!(list && list.length >= 2);
     }
 
-    function frCalibPointsFor(mode) {
-        const idMap = {
-            [FR_MODE_SINE]: 'frCalibPointsSine',
-            [FR_MODE_DIRECT]: 'frCalibPointsDirect',
-            [FR_MODE_DIRECT470]: 'frCalibPointsDirect470',
-            [FR_MODE_DIRECT8]: 'frCalibPointsDirect8',
-            [FR_MODE_DIODE]: 'frCalibPointsDiode'
-        };
-        const el = document.getElementById(idMap[normalizeMode(mode)]);
-        const n = el ? parseInt(el.value, 10) : 0;
+    function frCalSelectedModeKey() {
+        const el = document.querySelector('#frCalModeGrid input[name="frCalMode"]:checked');
+        return (el && FR_CAL_MODE_META[el.value]) ? el.value : 'direct';
+    }
+    function frCalSelectedTarget() {
+        const el = document.querySelector('input[name="frCalTarget"]:checked');
+        return el ? el.value : 'both';
+    }
+    function frCalibPointsFor() {
+        const n = selFrCalPoints ? parseInt(selFrCalPoints.value, 10) : 0;
         return (n && n >= 4) ? n : 0;
+    }
+    const FR_CAL_OPTS_KEY = 'microtester_fr_cal_opts';
+    function saveFrCalMenuPrefs() {
+        try {
+            localStorage.setItem(FR_CAL_OPTS_KEY, JSON.stringify({
+                mode: frCalSelectedModeKey(),
+                target: frCalSelectedTarget(),
+                points: selFrCalPoints ? selFrCalPoints.value : '1024',
+                oversample: selFrCalOversample ? selFrCalOversample.value : '16'
+            }));
+        } catch (e) { /* ignore */ }
+    }
+    function restoreFrCalMenuPrefs() {
+        let opts = null;
+        try { opts = JSON.parse(localStorage.getItem(FR_CAL_OPTS_KEY) || 'null'); } catch (e) { /* ignore */ }
+        if (!opts || typeof opts !== 'object') return;
+        if (opts.mode && FR_CAL_MODE_META[opts.mode]) {
+            const r = document.querySelector(`#frCalModeGrid input[name="frCalMode"][value="${opts.mode}"]`);
+            if (r) r.checked = true;
+        }
+        if (opts.target === 'both' || opts.target === 'gain' || opts.target === 'phase') {
+            const r = document.querySelector(`input[name="frCalTarget"][value="${opts.target}"]`);
+            if (r) r.checked = true;
+        }
+        if (selFrCalPoints && opts.points && selFrCalPoints.querySelector(`option[value="${opts.points}"]`)) {
+            selFrCalPoints.value = String(opts.points);
+        }
+        if (selFrCalOversample && opts.oversample && selFrCalOversample.querySelector(`option[value="${opts.oversample}"]`)) {
+            selFrCalOversample.value = String(opts.oversample);
+        }
+    }
+    function refreshFrCalMenu() {
+        if (!frCalMenuPane) return;
+        const ets = frEtsEnabled();
+        if (chkFrCalEts && chkFrCalEts.checked !== ets) chkFrCalEts.checked = ets;
+        if (frCalEtsBar) frCalEtsBar.classList.toggle('off', !ets);
+        if (frCalEtsState) {
+            frCalEtsState.innerText = ets ? 'ON' : 'OFF';
+            frCalEtsState.style.color = ets ? '#4ade80' : '#fbbf24';
+        }
+        if (frCalProfileText) frCalProfileText.innerText = frCalProfile();
+        const realCeil = frMaxFreqHz();
+        if (frCalRangeText) {
+            frCalRangeText.innerText = ets
+                ? `ETS active: Direct / Sine HS up to ${fmtHz(FR_ETS_MAX_HZ)} · realtime ceiling ${fmtHz(realCeil)}`
+                : `ETS off: realtime ceiling ${fmtHz(realCeil)} · turn ETS on to extend Direct / Sine HS to ${fmtHz(FR_ETS_MAX_HZ)}`;
+        }
+        document.querySelectorAll('#frCalModeGrid input[name="frCalMode"]').forEach((inp) => {
+            const key = inp.value;
+            const meta = FR_CAL_MODE_META[key];
+            if (!meta) return;
+            const card = inp.closest('.fr-cal-card');
+            if (card) card.classList.toggle('selected', inp.checked);
+            const rangeEl = document.querySelector(`[data-cal-range="${key}"]`);
+            if (rangeEl) {
+                const ceil = frCeilingHzForMode(meta.mode);
+                let label = `${fmtHz(10)} – ${fmtHz(ceil)}`;
+                if (meta.etsExtends && ets && ceil > realCeil) label += ' · ETS';
+                rangeEl.innerText = label;
+            }
+        });
+        const key = frCalSelectedModeKey();
+        const meta = FR_CAL_MODE_META[key];
+        const m = meta.mode;
+        const isDiode = (m === FR_MODE_DIODE);
+        if (isDiode) {
+            // Diode detector calibration is magnitude-only (zero + reference).
+            const gain = document.querySelector('input[name="frCalTarget"][value="gain"]');
+            if (gain) gain.checked = true;
+        }
+        document.querySelectorAll('input[name="frCalTarget"]').forEach((r) => {
+            r.disabled = isDiode && r.value !== 'gain';
+            const pill = r.closest('.fr-cal-pill');
+            if (pill) pill.classList.toggle('selected', r.checked);
+        });
+        if (frCalMenuHint) {
+            let html = meta.hint;
+            if (meta.etsExtends) {
+                html += ets
+                    ? `<br><span style="color:#4ade80;">ETS is ON — sweep covers up to ${fmtHz(FR_ETS_MAX_HZ)} in the separate "${frCalProfile()}" profile.</span>`
+                    : `<br><span style="color:#fbbf24;">ETS is OFF — sweep stops at the realtime ceiling ${fmtHz(realCeil)}. Turn ETS on to calibrate up to ${fmtHz(FR_ETS_MAX_HZ)}.</span>`;
+            } else if (ets) {
+                html += '<br><span style="color:#94a3b8;">ETS does not extend this mode\'s range.</span>';
+            }
+            frCalMenuHint.innerHTML = html;
+        }
+        if (frCalAccuracyHint) {
+            const pts = frCalibPointsFor() || 1024;
+            const ov = selFrCalOversample ? parseInt(selFrCalOversample.value, 10) : 16;
+            const ovTxt = (ov > 0) ? `${ov}× oversampling` : 'no oversampling (1×)';
+            const ceil = frCeilingHzForMode(m);
+            const slow = (m === FR_MODE_SINE || m === FR_MODE_SINE_HS) ? ' Sine is the slowest mode; 128–512 pts is often enough for a quick check.' : '';
+            frCalAccuracyHint.innerText = `${pts} points · ${ovTxt} · ${fmtHz(10)} – ${fmtHz(ceil)}. More points = denser reference curve but longer calibration.${slow}`;
+        }
+    }
+    function openFrCalMenu() {
+        if (!modalFr) return;
+        if (state.busy || state.sweeping) {
+            setStatus('Stop the current sweep before calibrating', 'active');
+            return;
+        }
+        restoreFrCalMenuPrefs();
+        if (frCalMenuPane) frCalMenuPane.style.display = '';
+        if (frCalProgressPane) frCalProgressPane.style.display = 'none';
+        const modalTitle = document.getElementById('frModalTitle');
+        if (modalTitle) modalTitle.innerText = 'Frequency Response Calibration';
+        const closeMenu = () => modalFr.classList.remove('active');
+        if (btnFrModalCancel) btnFrModalCancel.onclick = closeMenu;
+        if (btnFrModalClose) btnFrModalClose.onclick = closeMenu;
+        if (btnFrModalNext) {
+            btnFrModalNext.style.display = 'inline-block';
+            btnFrModalNext.innerText = 'Start calibration ▶';
+            btnFrModalNext.disabled = false;
+            btnFrModalNext.onclick = () => {
+                saveFrCalMenuPrefs();
+                const key = frCalSelectedModeKey();
+                const mode = FR_CAL_MODE_META[key] ? FR_CAL_MODE_META[key].mode : FR_MODE_DIRECT;
+                runAutoCalibration(key);
+            };
+        }
+        refreshFrCalMenu();
+        modalFr.classList.add('active');
     }
 
     async function runAutoCalibration(forceMode, pointsOverride) {
@@ -1588,10 +2723,10 @@ document.addEventListener('DOMContentLoaded', () => {
         parseConfig();
         const calModeNum = normalizeMode(forceMode || chooseMode(state.fmin));
         state.calFmin = 10;
-        state.calFmax = (calModeNum === FR_MODE_DIODE) ? 42000000 : 1000000;
+        state.calFmax = frCeilingHzForMode(calModeNum);
         const customPoints = (pointsOverride && pointsOverride >= 4) ? pointsOverride : frCalibPointsFor(calModeNum);
-        state.calN = (customPoints > 0) ? customPoints : ((calModeNum === FR_MODE_SINE) ? 1024 : ((calModeNum === FR_MODE_DIODE) ? 53 : 40));
-        state.calMode = (calModeNum === FR_MODE_SINE) ? 'sine' : ((calModeNum === FR_MODE_DIRECT8) ? 'direct8' : ((calModeNum === FR_MODE_DIRECT470) ? 'direct470' : ((calModeNum === FR_MODE_DIRECT) ? 'direct' : 'diode')));
+        state.calN = (customPoints > 0) ? customPoints : (((calModeNum === FR_MODE_SINE || calModeNum === FR_MODE_SINE_HS)) ? 1024 : ((calModeNum === FR_MODE_DIODE) ? 53 : 40));
+        state.calMode = (calModeNum === FR_MODE_SINE) ? 'sine' : ((calModeNum === FR_MODE_SINE_HS) ? 'sinehs' : ((calModeNum === FR_MODE_DIRECT8) ? 'direct8' : ((calModeNum === FR_MODE_DIRECT470) ? 'direct470' : ((calModeNum === FR_MODE_DIRECT) ? 'direct' : 'diode'))));
 
         const modal = document.getElementById('modalFrCalib');
         const modalTitle = document.getElementById('frModalTitle');
@@ -1613,44 +2748,38 @@ document.addEventListener('DOMContentLoaded', () => {
         const isDiode = (calModeNum === FR_MODE_DIODE);
         let currentStep = isDiode ? 1 : 2; // For Sine and Direct: jump straight to reference sweep step
         const pointLLs = buildUniversalCalPoints(calModeNum, customPoints);
+        const calRangeLL = `${fmtHz(pointLLs[0])} – ${fmtHz(pointLLs[pointLLs.length - 1])}`;
 
         if (modalTitle) {
-            const extra = ` (${pointLLs.length} pts · ${fmtHz(pointLLs[0])} – ${fmtHz(pointLLs[pointLLs.length - 1])})`;
+            const extra = ` (${pointLLs.length} pts · ${calRangeLL})`;
             modalTitle.innerText = `FR Calibration — ${modeName(calModeNum)}${extra}`;
         }
 
         const getStepDesc = (step) => {
             if (calModeNum === FR_MODE_SINE) {
-                return `Connect <strong>DAC OUT (PB5) directly to PB0 (ADC input)</strong> with a jumper wire.<br><strong style="color:#f59e0b;">Do NOT connect the DUT yet</strong> (leave open to GND).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using the Sigma-Delta DAC (PB5) and Goertzel detector (PB0). Zero offset is not required.</span>`;
+                return `Connect <strong>DAC OUT (PB5) directly to PB0 (ADC input)</strong> with a jumper wire.<br><strong style="color:#f59e0b;">Do NOT connect the DUT yet</strong> (leave open to GND).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · ${calRangeLL}) will be measured using the Sigma-Delta DAC (PB5) and Goertzel detector (PB0). Zero offset is not required.</span>`;
+            } else if (calModeNum === FR_MODE_SINE_HS) {
+                return `Connect <strong>DAC OUT (PB5) directly to PB0 (ADC input)</strong> with a jumper wire.<br><strong style="color:#f59e0b;">Do NOT connect the DUT yet</strong> (leave open to GND).<br><span style="color:#94a3b8; font-size:12px;">Universal Sine HS reference calibration (${pointLLs.length} points · ${calRangeLL}) will be measured using the Sigma-Delta DAC (PB5) and Goertzel detector (PB0)${frEtsEnabled() ? '; ETS is ON, so points above the realtime ceiling use the aliased path up to 15 MHz.' : '; ETS is OFF, so the range stays at the realtime ceiling (enable ETS in Settings and recalibrate for up to 15 MHz).'} Zero offset is not required.</span>`;
             } else if (calModeNum === FR_MODE_DIRECT8) {
-                return `Connect <strong>PA8 (Square Wave Meander Out) directly to PB0 (ADC input)</strong> with a jumper wire (bypass DUT to GND side).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using PA8 meander generator and PB0 Goertzel detector.</span>`;
+                return `Connect <strong>PA8 (Square Wave Meander Out) directly to PB0 (ADC input)</strong> with a jumper wire (bypass DUT to GND side).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · ${calRangeLL}) will be measured using PA8 meander generator and PB0 Goertzel detector.</span>`;
             } else if (calModeNum === FR_MODE_DIRECT || calModeNum === FR_MODE_DIRECT470) {
-                return `Connect <strong>TP2 (PA6 Square Wave Meander Out) directly to TP1 (PA7 ADC input)</strong> with a jumper wire (bypass DUT).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 1 MHz) will be measured using TP2 meander generator and TP1 Goertzel detector.</span>`;
+                return `Connect <strong>TP2 (PA6 Square Wave Meander Out) directly to TP1 (PA7 ADC input)</strong> with a jumper wire (bypass DUT).<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · ${calRangeLL}) will be measured using TP2 meander generator and TP1 Goertzel detector.</span>`;
             } else {
                 if (step === 1) {
                     return `Step 1 of 2: Please disconnect <strong>PA8</strong> from the diode detector probe (leave open circuit / no signal) to measure the diode detector zero DC offset.<br><span style="color:#94a3b8; font-size:12px;">This measures the zero-signal DC baseline of your detector.</span>`;
                 } else {
-                    return `Step 2 of 2: Connect <strong>PA8 (Square Wave Meander Out)</strong> directly to the <strong>Diode Detector input</strong> (bypass DUT), with Diode Detector output connected to <strong>PB0</strong>.<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · 10 Hz – 42 MHz) will be measured.</span>`;
+                    return `Step 2 of 2: Connect <strong>PA8 (Square Wave Meander Out)</strong> directly to the <strong>Diode Detector input</strong> (bypass DUT), with Diode Detector output connected to <strong>PB0</strong>.<br><span style="color:#94a3b8; font-size:12px;">Universal reference calibration (${pointLLs.length} points · ${calRangeLL}) will be measured.</span>`;
                 }
             }
         };
 
         const resetModalState = () => {
             currentStep = isDiode ? 1 : 2;
+            if (frCalMenuPane) frCalMenuPane.style.display = 'none';
+            if (frCalProgressPane) frCalProgressPane.style.display = '';
             if (stepDesc) {
                 stepDesc.style.display = 'block';
                 stepDesc.innerHTML = getStepDesc(currentStep);
-            }
-            const targetRow = document.getElementById('frModalTargetRow');
-            if (targetRow) {
-                targetRow.style.display = isDiode ? 'none' : 'flex';
-            }
-            const pointsRow = document.getElementById('frModalPointsRow');
-            if (pointsRow) {
-                pointsRow.style.display = 'flex';
-                pointsRow.querySelectorAll('select[data-mode]').forEach((s) => {
-                    s.style.display = (s.dataset.mode === state.calMode) ? '' : 'none';
-                });
             }
             if (progContainer) progContainer.style.display = 'none';
             if (resultsEl) resultsEl.style.display = 'none';
@@ -1720,11 +2849,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Reference Sweep for Sine, Direct, or Diode
                     btnNext.disabled = true;
                     if (btnCancel) btnCancel.disabled = true;
-                    const targetRow = document.getElementById('frModalTargetRow');
-                    if (targetRow) targetRow.style.display = 'none';
-                    const pointsRow = document.getElementById('frModalPointsRow');
-                    if (pointsRow) pointsRow.style.display = 'none';
-                    const selCalOver = document.getElementById('frCalibOversample');
+                    const selCalOver = selFrCalOversample || document.getElementById('frCalibOversample');
                     if (selCalOver) {
                         const ov = parseInt(selCalOver.value, 10);
                         state.oversample = isNaN(ov) ? 16 : Math.max(0, ov);
@@ -1748,6 +2873,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                             const resp = await requestPoint(f, calModeNum);
                             if (!resp) throw new Error('Cancelled or no response');
+                            if (resp.mode === 0xFF) throw new Error('Capture failed at ' + fmtHz(f) + ' — calibration aborted, previous calibration kept');
                             fresh.push({
                                 freq: resp.freq >>> 0,
                                 mode: calModeNum,
@@ -1759,8 +2885,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                         if (fresh.length < 2) throw new Error('Calibration incomplete');
 
-                        const calTargetSel = document.getElementById('frCalibTarget');
-                        const calTarget = calTargetSel ? calTargetSel.value : 'both';
+                        const calTarget = frCalSelectedTarget();
 
                         if (calTarget === 'both') {
                             state.ref = state.ref.filter(p => normalizeMode(p.mode) !== calModeNum).concat(fresh);
@@ -1793,6 +2918,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
 
                         invalidateRefIndex();
+                        calBorrowedFrom = '';
                         state.dut = [];
                         saveCal();
                         updateFrBadge();
@@ -1802,7 +2928,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         if (stepDesc) stepDesc.style.display = 'none';
 
                         if (resultsEl) {
-                            const targetLabel = (calTarget === 'gain') ? 'Gain Only (АЧХ)' : ((calTarget === 'phase') ? 'Phase Only (ФЧХ)' : 'Gain & Phase (Both)');
+                            const targetLabel = (calTarget === 'gain') ? 'Gain Only' : ((calTarget === 'phase') ? 'Phase Only' : 'Gain & Phase (Both)');
                             let detailsHtml = '';
                             if (calModeNum === FR_MODE_SINE) {
                                 detailsHtml = `
@@ -1813,6 +2939,18 @@ document.addEventListener('DOMContentLoaded', () => {
                                     <div>• Input: <strong>PB0 (ADC Goertzel Lock-in)</strong></div>
                                     <div>• Reference Baselines: <strong>Gain 0.0 dB / Phase 0.0°</strong></div>
                                     <div>• Calibrated Points: <strong>Gain: ${fresh.length} pts, Phase: ${fresh.length} pts</strong></div>
+                                    <div style="margin-top: 8px; color: #38bdf8; font-size: 11px;">Calibration stored. Connect your DUT between PB5 and PB0 and click "Gain Sweep", "Phase Sweep", or "Bode (Both)"!</div>
+                                `;
+                            } else if (calModeNum === FR_MODE_SINE_HS) {
+                                detailsHtml = `
+                                    <div style="color: #4ade80; font-weight: bold; margin-bottom: 8px;">Universal Sine HS FR/PR Calibration Complete!</div>
+                                    <div>• Mode: <strong>Sine HS (${calRangeLL})</strong></div>
+                                    <div>• Calibrated Target: <strong>${targetLabel}</strong></div>
+                                    <div>• Generator Output: <strong>PB5 (Sigma-Delta DAC)</strong></div>
+                                    <div>• Input: <strong>PB0 (ADC Goertzel${frEtsEnabled() ? ', aliased above realtime' : ''})</strong></div>
+                                    <div>• Reference Baselines: <strong>Gain 0.0 dB / Phase 0.0°</strong></div>
+                                    <div>• Calibrated Points: <strong>Gain: ${fresh.length} pts, Phase: ${fresh.length} pts</strong></div>
+                                    <div>• Profile: <strong>${frCalClockLabel()}</strong></div>
                                     <div style="margin-top: 8px; color: #38bdf8; font-size: 11px;">Calibration stored. Connect your DUT between PB5 and PB0 and click "Gain Sweep", "Phase Sweep", or "Bode (Both)"!</div>
                                 `;
                             } else if (calModeNum === FR_MODE_DIRECT8) {
@@ -1867,6 +3005,59 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    // VNA calibration sweep: measures the raw complex ratio H = Vdut/Vref
+    // across the current grid for one standard (THRU for S21; OPEN/SHORT/LOAD
+    // for S11 SOL) and stores it in the clock/ETS-specific VNA profile.
+    async function runVnaCalibration(kind) {
+        if (!state.vna) return;
+        if (typeof microTester === 'undefined' || !microTester.device) {
+            const connectOk = await (microTester ? microTester.connect() : false);
+            if (!connectOk || !microTester.device) {
+                alert('Please connect the MicroTester USB device first via "Connect USB" at the top right.');
+                return;
+            }
+        }
+        if (state.busy) return;
+        const valid = ['thru', 'open', 'short', 'load'];
+        if (!valid.includes(kind)) return;
+        const labels = { thru: 'THRU', open: 'OPEN', short: 'SHORT', load: 'LOAD' };
+        parseConfig();
+        state.busy = true;
+        setButtons();
+        try {
+            await sendFrStart();
+            const points = buildPoints();
+            const data = [];
+            for (let i = 0; i < points.length; i++) {
+                if (!state.busy) throw new Error('Cancelled');
+                const f = points[i];
+                setStatus(`VNA cal ${labels[kind]} ${i + 1}/${points.length} - ${fmtHz(f)}`, 'active');
+                const resp = await requestPoint(f, FR_MODE_VNA);
+                if (!resp) throw new Error('Cancelled or no response');
+                if (resp.mode === 0xFF) throw new Error('Capture failed at ' + fmtHz(f));
+                // SHORT legitimately gives Vdut ~ 0 (H ~ 0); all other
+                // standards must show signal on both PA7 and PB0.
+                if ((resp.value >>> 0) === 0 && kind !== 'short') {
+                    throw new Error('No signal at ' + fmtHz(f) + ' - check PA7/PB0 wiring');
+                }
+                data.push(vnaComplexFromResponse(resp));
+            }
+            if (data.length < 1) throw new Error('Calibration incomplete');
+            data.sort((a, b) => a.freq - b.freq);
+            vnaCal[kind] = data;
+            saveVnaCal();
+            setStatus(`VNA ${labels[kind]} calibration done (${data.length} pts, ${frCalClockLabel()})`, '');
+        } catch (e) {
+            alert('VNA calibration failed: ' + (e && e.message ? e.message : e));
+            setStatus('VNA calibration failed', 'stopped');
+        } finally {
+            state.busy = false;
+            setButtons();
+            updateVnaUi();
+            render();
+        }
+    }
+
     async function startSweep() {
         if (typeof microTester === 'undefined' || !microTester.device) {
             if (typeof microTester !== 'undefined') {
@@ -1885,28 +3076,43 @@ document.addEventListener('DOMContentLoaded', () => {
         const mode = chooseMode(state.fmin);
 
         state.busy = true;
+        state.continuous = !!(chkContinuous && chkContinuous.checked);
         setButtons();
         resetGraphView();
 
         try {
             await sendFrStart();
-            const points = buildPoints();
-            await runSweep(points);
+            let pass = 0;
+            do {
+                pass++;
+                const points = buildPoints();
+                if (state.continuous) {
+                    setStatus(`Continuous · pass ${pass} · ${points.length} pts · ${modeName(mode)}`, 'active');
+                }
+                await runSweep(points);
+                if (!state.busy) break; // stopped mid-pass (Stop button / disconnect)
+                if (state.continuous && state.dut.length === 0) break; // dead device: don't hammer it in a tight loop
+            } while (state.busy && state.continuous && (!chkContinuous || chkContinuous.checked));
             saveCal();
             updateFrBadge();
             resetGraphView();
 
-            const span = refSpan(mode);
-            if (!span) {
-                setStatus('Sweep OK (Normalized)', '');
+            if (state.continuous && !state.busy) {
+                setStatus(`Continuous stopped after ${pass} pass(es)`, 'stopped');
             } else {
-                setStatus('Sweep OK', '');
+                const span = refSpan(mode);
+                if (!span) {
+                    setStatus('Sweep OK (Normalized)', '');
+                } else {
+                    setStatus('Sweep OK', '');
+                }
             }
             render();
         } catch (e) {
             setStatus('Sweep failed: ' + (e && e.message ? e.message : e), 'stopped');
         } finally {
             state.busy = false;
+            state.continuous = false;
             setButtons();
             render();
         }
@@ -1921,8 +3127,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (legendGain) legendGain.style.display = (mode === 'phase') ? 'none' : 'inline-flex';
         if (legendPhase) legendPhase.style.display = (mode === 'gain') ? 'none' : 'inline-flex';
 
+        const vnaLabel = (state.vnaType === 's11') ? 'S11' : 'S21';
+        if (legendGain) {
+            legendGain.textContent = state.vna ? `${vnaLabel} (dB)` : 'Gain (dB)';
+        }
         if (lblPlotTitle) {
-            if (mode === 'gain') lblPlotTitle.innerText = 'Frequency Response (Gain)';
+            if (state.vna) {
+                const base = 'VNA ' + vnaLabel;
+                if (mode === 'gain') lblPlotTitle.innerText = base + ' (Magnitude)';
+                else if (mode === 'phase') lblPlotTitle.innerText = base + ' (Phase)';
+                else lblPlotTitle.innerText = base + ' (Magnitude & Phase)';
+            } else if (mode === 'gain') lblPlotTitle.innerText = 'Frequency Response (Gain)';
             else if (mode === 'phase') lblPlotTitle.innerText = 'Phase Response (Phase Shift)';
             else lblPlotTitle.innerText = 'Bode Plot (Gain & Phase)';
         }
@@ -1940,7 +3155,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnSweepPhase) {
         btnSweepPhase.addEventListener('click', () => {
             parseConfig();
-            if (state.mode === 'diode') {
+            if (!state.vna && state.mode === 'diode') {
                 if (selMode) {
                     selMode.value = 'sine';
                     selMode.dispatchEvent(new Event('change'));
@@ -1954,7 +3169,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnSweepBode) {
         btnSweepBode.addEventListener('click', () => {
             parseConfig();
-            if (state.mode === 'diode') {
+            if (!state.vna && state.mode === 'diode') {
                 if (selMode) {
                     selMode.value = 'sine';
                     selMode.dispatchEvent(new Event('change'));
@@ -1970,11 +3185,47 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnViewBoth) btnViewBoth.addEventListener('click', () => setViewMode('both'));
 
     if (btnStop) btnStop.addEventListener('click', stopSweep);
-    if (btnCalibDiode) btnCalibDiode.addEventListener('click', () => runAutoCalibration('diode'));
-    if (btnCalibDirect) btnCalibDirect.addEventListener('click', () => runAutoCalibration('direct'));
-    if (btnCalibDirect470) btnCalibDirect470.addEventListener('click', () => runAutoCalibration('direct470'));
-    if (btnCalibDirect8) btnCalibDirect8.addEventListener('click', () => runAutoCalibration('direct8'));
-    if (btnCalibSine) btnCalibSine.addEventListener('click', () => runAutoCalibration('sine'));
+    if (btnCalibOpen) btnCalibOpen.addEventListener('click', openFrCalMenu);
+    if (btnCalibOpenFr) btnCalibOpenFr.addEventListener('click', openFrCalMenu);
+
+    // FR calibration menu controls: update selection classes, prefs and hints.
+    document.querySelectorAll('input[name="frCalTarget"]').forEach((r) => {
+        r.addEventListener('change', () => {
+            saveFrCalMenuPrefs();
+            refreshFrCalMenu();
+        });
+    });
+    document.querySelectorAll('#frCalModeGrid input[name="frCalMode"]').forEach((r) => {
+        r.addEventListener('change', () => {
+            saveFrCalMenuPrefs();
+            refreshFrCalMenu();
+        });
+    });
+    if (selFrCalPoints) {
+        selFrCalPoints.addEventListener('change', () => {
+            saveFrCalMenuPrefs();
+            refreshFrCalMenu();
+        });
+    }
+    if (selFrCalOversample) {
+        selFrCalOversample.addEventListener('change', () => {
+            saveFrCalMenuPrefs();
+            refreshFrCalMenu();
+        });
+    }
+    if (chkFrCalEts) {
+        chkFrCalEts.addEventListener('change', () => {
+            if (chkEts) {
+                if (chkEts.checked !== chkFrCalEts.checked) {
+                    chkEts.checked = chkFrCalEts.checked;
+                    chkEts.dispatchEvent(new Event('change'));
+                }
+            } else {
+                try { localStorage.setItem('microtester_fr_ets', chkFrCalEts.checked ? 'true' : 'false'); } catch (e) { /* ignore */ }
+            }
+            refreshFrCalMenu();
+        });
+    }
     if (btnCalibReset) {
         btnCalibReset.addEventListener('click', () => {
             state.zero = { diode: 0, direct: 0 };
@@ -1985,7 +3236,7 @@ document.addEventListener('DOMContentLoaded', () => {
             updateFrBadge();
             resetGraphView();
             render();
-            setStatus('FR calibration reset to factory defaults', '');
+            setStatus('FR calibration reset to factory defaults (' + frCalClockLabel() + ')', '');
         });
     }
 
@@ -2114,10 +3365,64 @@ document.addEventListener('DOMContentLoaded', () => {
         cfgShowDebugLog.addEventListener('change', syncDebugLogCard);
     }
 
+    // Board clock updates after OC state arrives (1.4 MHz stock / 1.6 MHz @96 / 2.0 MHz @120):
+    // refresh the Sweep Stop ceiling and knob scale without reloading.
+    let lastFrCeilingHz = null;
+    window.addEventListener('mt-clock-changed', () => {
+        const newProfile = frCalProfile();
+        if (newProfile !== calProfile && !state.busy && !state.sweeping) {
+            // Clock actually changed (stock <-> OC): flush the current
+            // profile's calibration under its own key, then load the other
+            // clock's slot (its real calibration, or fresh defaults).
+            // shortcut: a clock switch mid-sweep is ignored here; OC toggle
+            // resets the board, so this cannot be hit in practice.
+            saveCal();
+            saveVnaCal();
+            calProfile = newProfile;
+            state.zero = { diode: 0, direct: 0 };
+            state.ref = [];
+            state.dut = [];
+            state.calFmin = 0; state.calFmax = 0; state.calN = 0; state.calMode = '';
+            loadCal();
+            loadVnaCal();
+        } else if (newProfile === calProfile) {
+            // Same clock (e.g. reconnect): upgrade synthetic default curves
+            // to the current grid ceiling. Real calibrated curves are kept.
+            const modes = [FR_MODE_SINE, FR_MODE_SINE_HS, FR_MODE_DIRECT, FR_MODE_DIRECT470, FR_MODE_DIRECT8, FR_MODE_DIODE];
+            for (const m of modes) {
+                const pts = state.ref.filter(p => normalizeMode(p.mode) === m);
+                if (pts.length > 0 && pts.every(p => p.isDefault)) {
+                    state.ref = state.ref.filter(p => normalizeMode(p.mode) !== m);
+                    state.ref.push(...getDefaultRef(m));
+                }
+            }
+            invalidateRefIndex();
+        }
+        if (inpFmax) {
+            const cap = frCeilingHzForMode(state.mode);
+            const cur = parseFreqString(inpFmax.value, cap);
+            // Follow the ceiling only while the field sits at the previous
+            // default max (1.4 -> 1.6 MHz when OC connects); custom values stay.
+            if (cur > cap) inpFmax.value = String(cap);
+            else if (lastFrCeilingHz !== null && cur === lastFrCeilingHz && cur !== cap) inpFmax.value = String(cap);
+            inpFmax.title = `Max ${(cap / 1000000).toFixed(1)} MHz (${Math.round((typeof MT_SYSCLK_HZ === 'number' ? MT_SYSCLK_HZ : 84000000) / 1000000)} MHz board)`;
+        }
+        lastFrCeilingHz = frCeilingHzForMode(state.mode);
+        parseConfig();
+        if (frKnobFmin) frKnobFmin.sync();
+        if (frKnobFmax) frKnobFmax.sync();
+        updateFrBadge();
+        updateVnaUi();
+        render();
+    });
+
     // Initialize calibration and render
+    if (!calProfile) calProfile = frCalProfile();
     loadCal();
+    loadVnaCal();
     updateFrBadge();
     parseConfig();
+    updateVnaUi();
     render();
 
     setInterval(() => {

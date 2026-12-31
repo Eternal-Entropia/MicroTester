@@ -1,7 +1,10 @@
+#include "board_config.h"
+#if MT_HAS_COMP
 #include "comp_tester.h"
 #include "protocol.h"
 #include <math.h>
 #include "adc_sampler.h"
+#include "freq_resp.h"
 #include <Adafruit_TinyUSB.h>
 
 static float vdda_mv = 3300.0f;
@@ -95,6 +98,9 @@ enum TesterState {
 static TesterState state = STATE_IDLE;
 static uint32_t state_timer = 0;
 static uint8_t tester_mode = 0;
+// Selected component family (COMP_TARGET_*). AUTO keeps the full auto-detect
+// flow; other values narrow analyze_data()/STATE_ANALYZE to that family only.
+static uint8_t g_comp_target = COMP_TARGET_AUTO;
 static uint8_t scan_step = 0;
 static bool result_ready = false;
 static CompResult final_result;
@@ -165,6 +171,110 @@ static uint16_t read_adc_avg(uint8_t pin) {
     return sum / g_comp_oversample;
 }
 
+uint8_t comp_probe_adc_pin(uint8_t probe) {
+    return (probe < 3) ? probes[probe].adc_pin : probes[0].adc_pin;
+}
+
+uint8_t comp_probe_rl_pin(uint8_t probe) {
+    return (probe < 3) ? probes[probe].rl_pin : probes[0].rl_pin;
+}
+
+uint8_t comp_probe_rh_pin(uint8_t probe) {
+    return (probe < 3) ? probes[probe].rh_pin : probes[0].rh_pin;
+}
+
+uint8_t comp_probe_sampler_idx(uint8_t probe) {
+    // adc_sampler mapPin(): index 4 = PA5, 5 = PA6, 6 = PA7.
+    return (probe < 3) ? (uint8_t)(6 - probe) : 6;
+}
+
+// Fixed-count ADC average for the LC pair scan: bounded regardless of the
+// user oversampling setting (which can be 65536x and would make the scan
+// take seconds per reading).
+static uint16_t comp_read_adc_avg256(uint8_t pin) {
+    uint32_t sum = 0;
+    for (int i = 0; i < 256; i++) sum += analogRead(pin);
+    return (uint16_t)(sum / 256);
+}
+
+// DC resistance between pV (RL VCC) and pG (RL GND) in one direction.
+// A pure capacitor fails twice over: its GND-node voltage decays toward 0
+// while charging (drift check below), and a settled cap leaves vG ~ 0.
+// A coil DCR (the tank's active resistance) is stable, so it passes.
+static bool comp_measure_pair_rdc_dir(uint8_t pV, uint8_t pG, uint32_t* outR100) {
+    set_probe_rl_gnd(0);
+    set_probe_rl_gnd(1);
+    set_probe_rl_gnd(2);
+    comp_delay_ms(20);
+
+    set_probe_hiz(0);
+    set_probe_hiz(1);
+    set_probe_hiz(2);
+    set_probe_rl_vcc(pV);
+    set_probe_rl_gnd(pG);
+    comp_delay_ms(25);
+
+    uint16_t vV = comp_read_adc_avg256(probes[pV].adc_pin);
+    uint16_t vG = comp_read_adc_avg256(probes[pG].adc_pin);
+    comp_delay_ms(15);
+    uint16_t vG2 = comp_read_adc_avg256(probes[pG].adc_pin);
+
+    uint32_t drift = (vG > vG2) ? (vG - vG2) : (vG2 - vG);
+    if (drift > 20 && drift > (uint32_t)vG / 10) return false; // still charging: capacitive, not active R
+
+    if (vG < 20 || vG > 4050 || vV <= vG) return false;
+    uint32_t rl_gnd = g_RL[pG] / 10; // in Ohms
+    if (rl_gnd == 0) rl_gnd = 680;
+    *outR100 = (uint32_t)(((uint64_t)rl_gnd * 100ULL * (uint64_t)(vV - vG)) / (uint64_t)vG);
+    return true;
+}
+
+bool comp_tester_find_lc_pair(uint8_t* outDrive, uint8_t* outSense, uint32_t* outRdcX100, uint32_t outPairR100[3]) {
+    static const uint8_t pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+    const uint32_t NO_R = 0xFFFFFFFFUL;
+    uint32_t bestR = NO_R;
+    uint8_t bestA = 0xFF, bestB = 0xFF;
+
+    for (int p = 0; p < 3; p++) {
+        if (outPairR100) outPairR100[p] = NO_R;
+        uint32_t r1 = 0, r2 = 0;
+        bool ok1 = comp_measure_pair_rdc_dir(pairs[p][0], pairs[p][1], &r1);
+        bool ok2 = comp_measure_pair_rdc_dir(pairs[p][1], pairs[p][0], &r2);
+        if (!ok1 || !ok2) continue;
+        // Bidirectional-symmetry gate, as in the resistor detector — but
+        // with an absolute tolerance: a low-DCR coil drops only a few ADC
+        // counts across the DUT, so pure relative symmetry flaps on noise
+        // (e.g. 2.3 ohm vs 0.7 ohm on the same coil) and would reject the
+        // very tanks this scan exists to find.
+        uint32_t mx = (r1 > r2) ? r1 : r2;
+        uint32_t df = (r1 > r2) ? (r1 - r2) : (r2 - r1);
+        if (mx == 0) continue;
+        if (df > 300 && ((uint64_t)df * 100ULL / mx) >= 35) continue; // >3 ohm apart AND >35% off
+        uint32_t avg = (r1 + r2) / 2;
+        if (outPairR100) outPairR100[p] = avg;
+        if (avg < bestR) { bestR = avg; bestA = pairs[p][0]; bestB = pairs[p][1]; }
+    }
+
+    set_probe_hiz(0);
+    set_probe_hiz(1);
+    set_probe_hiz(2);
+    if (bestA == 0xFF) return false;
+
+    // Normalise to FR-TP roles: TP3 (PA5, TIM2_CH1) can only be software-
+    // PWM driven (<= 500 kHz, TIM2 belongs to the ADC sampler), so when the
+    // pair contains TP3 it is always the sense probe. Pair TP1-TP2 keeps
+    // the legacy drive/sense assignment (TP2 -> TP1).
+    if (bestA == 2 || bestB == 2) {
+        if (outSense) *outSense = 2;
+        if (outDrive) *outDrive = (bestA == 2) ? bestB : bestA;
+    } else {
+        if (outDrive) *outDrive = 1;
+        if (outSense) *outSense = 0;
+    }
+    if (outRdcX100) *outRdcX100 = bestR;
+    return true;
+}
+
 void comp_tester_init() {
     analogReadResolution(12);
     set_probe_hiz(0);
@@ -172,7 +282,7 @@ void comp_tester_init() {
     set_probe_hiz(2);
 }
 
-void comp_tester_start(uint8_t mode, uint16_t oversample) {
+void comp_tester_start(uint8_t mode, uint16_t oversample, uint8_t target) {
     adc_sampler_stop();
     // 0 = 65536x, else clamp 64..65535
     if (oversample == 0) {
@@ -194,6 +304,7 @@ void comp_tester_start(uint8_t mode, uint16_t oversample) {
     }
     
     tester_mode = mode;
+    g_comp_target = (target <= COMP_TARGET_MOSFET) ? target : COMP_TARGET_AUTO;
     state = STATE_DISCHARGE;
     state_timer = millis();
     result_ready = false;
@@ -427,6 +538,7 @@ static bool test_mosfet_channel(uint8_t g, uint8_t d, uint8_t s, bool is_nch,
     return true;
 }
 
+#if 0 // old time-domain inductor measurement, superseded by the АЧХ check (measure_inductor_fr below); kept for rollback
 static bool measure_inductor(uint8_t pA, uint8_t pB, uint32_t r_dc_ohm100, uint32_t* out_uH, uint32_t* out_freq_hz) {
     if (pA >= 3 || pB >= 3 || pA == pB) return false;
     
@@ -648,9 +760,91 @@ static bool measure_inductor(uint8_t pA, uint8_t pB, uint32_t r_dc_ohm100, uint3
     
     return false;
 }
+#endif // measure_inductor (disabled)
+
+#if defined(ARDUINO_ARCH_STM32)
+#if 0 // FR inductance check disabled in the MCU: the MCU only does the DC scan,
+// the host runs the full FR (АЧХ) sweep and decides resistor/short vs inductor.
+// FR inductance check for parts the DC scan classified as resistors:
+// sweep the pair with the FR analyzer (Direct, known RL return on the
+// sense probe) up to the FR ceiling and look for reactance growing with
+// frequency, Z ~= Rdc + j*w*L. Catches coils whose current-rise signature
+// measure_inductor() missed (small/fast or very lossy parts). The host
+// refines L afterwards with its own full АЧХ fit (runLFrSweep).
+static uint32_t comp_fr_snap_freq(uint32_t f) {
+    // Mirror pwm_set_overflow_ticks(): the frequency the drive timer
+    // really produces for request f (rounded ticks, prescaler split).
+    const uint32_t clk = oc_busclk_hz();
+    if (f == 0 || clk == 0) return f;
+    uint32_t totalTicks = (clk + f / 2) / f;
+    if (totalTicks < 2) totalTicks = 2;
+    uint32_t presc = (totalTicks / 0x10000UL) + 1;
+    uint32_t ticks = totalTicks / presc;
+    if (ticks == 0) ticks = 1;
+    return clk / (ticks * presc);
+}
+
+static bool measure_inductor_fr(uint8_t pA, uint8_t pB, uint32_t r100, uint32_t* out_nH, uint32_t* out_freqHz) {
+    uint8_t drv, sen;
+    if (pA == 2 || pB == 2) { sen = 2; drv = (pA == 2) ? pB : pA; }
+    else { drv = 1; sen = 0; }
+    uint32_t rlSen = g_RL[sen] / 10;
+    if (rlSen == 0) rlSen = 680;
+    const float rdc = (float)r100 / 100.0f;
+    const float rl = (float)rlSen;
+    static const uint32_t freqs[] = {10000, 30000, 100000, 300000, 1000000};
+    const uint32_t fTop = fr_ets_is_enabled() ? FR_ETS_MAX_HZ : fr_max_freq_hz();
+    float Ls[16];
+    int nL = 0;
+    float bestX = 0.0f, bestPhi = 0.0f;
+    uint32_t bestF = 0, prevF = 0;
+    fr_start(0, 7, 0, 16, drv, sen, fr_ets_is_enabled());
+    for (unsigned i = 0; i <= sizeof(freqs) / sizeof(freqs[0]); i++) {
+        uint32_t fReq = (i < sizeof(freqs) / sizeof(freqs[0])) ? freqs[i] : fTop;
+        if (fReq > fTop) fReq = fTop;
+        uint32_t f = comp_fr_snap_freq(fReq);
+        if (f == 0 || f == prevF) continue;
+        prevF = f;
+        uint32_t mag = 0;
+        int16_t phc = 0;
+        if (!fr_measure_point(f, FR_MODE_DIRECT, &mag, &phc)) continue;
+        if (mag < 100) continue;
+        // Phase decides short vs inductor: phi_H = -atan(wL/(RL+Rdc)) < 0 and
+        // grows with f for a coil; a short/resistor keeps phi_H ~= 0. Phase is
+        // immune to the magnitude-scale systematic that poisons amplitude-only
+        // estimates at low frequencies.
+        float phiDeg = (float)phc / 100.0f;
+        if (phiDeg > -3.0f) continue;
+        float phi = phiDeg * 3.14159265f / 180.0f;
+        float X = (rl + rdc) * tanf(-phi);
+        if (f >= bestF) { bestF = f; bestX = X; bestPhi = phiDeg; }
+        if (phiDeg < -85.0f) continue;   // tan unstable near -90 deg: evidence only
+        if (nL < 16) Ls[nL++] = X / (2.0f * 3.14159265f * (float)f);
+    }
+    fr_stop();
+    if (nL < 2 || bestF == 0) return false;
+    for (int i = 0; i < nL; i++) for (int j = i + 1; j < nL; j++) if (Ls[j] < Ls[i]) { float t = Ls[i]; Ls[i] = Ls[j]; Ls[j] = t; }
+    float Lmed = Ls[nL / 2];
+    if (!(Lmed >= 1e-6f)) return false;
+    int consistent = 0;
+    for (int i = 0; i < nL; i++) if (fabsf(Ls[i] / Lmed - 1.0f) <= 0.5f) consistent++;
+    if (consistent < 2 || consistent * 2 < nL) return false;
+    // At the top valid frequency the reactance must dominate the resistance
+    // and the phase lag must be unambiguous (shorts sit at ~0 deg).
+    float rTop = (rdc > 1.0f) ? rdc : 1.0f;
+    if (bestX < 2.0f * rTop || bestPhi > -15.0f) return false;
+    if (out_nH) *out_nH = (uint32_t)(Lmed * 1e9f);
+    if (out_freqHz) *out_freqHz = bestF;
+    return true;
+}
+#endif // measure_inductor_fr (disabled; FR sweep is host-side)
+#else
+static bool measure_inductor_fr(uint8_t, uint8_t, uint32_t, uint32_t*, uint32_t*) { return false; }
+#endif
 
 // LC measurement lives on the host now: it runs an FR (CMD_FR_*) sweep
-// through TP2->TP1 and finds the resonance dip there. No LC engine here.
+// through the probe pair found by comp_tester_find_lc_pair() (DC-resistance
+// scan) and finds the resonance dip there. No LC sweep engine here.
 
 static void analyze_data() {
     memset(&final_result, 0, sizeof(final_result));
@@ -691,13 +885,13 @@ static void analyze_data() {
         diff01 < 15 && diff02 < 15 && diff12 < 15) {
         
         // It's a 3-way short! Fast oversampling calibration (~100 ms total)
-        float vV_01_rl = 0, vG_01_rl = 0, vV_02_rl = 0, vG_02_rl = 0, vV_12_rl = 0, vG_12_rl = 0;
+        float vV_01_rl = 0, vG_01_rl = 0, vV_02_rl = 0, vG_02_rl = 0;
         float vV_01_rh = 0, vG_01_rh = 0, vV_02_rh = 0, vG_02_rh = 0;
 
-        for (int step = 0; step < 5; step++) {
-            uint8_t pV = (step == 0 || step == 3) ? 0 : ((step == 2) ? 1 : 0);
-            uint8_t pG = (step == 0 || step == 3) ? 1 : ((step == 2) ? 2 : 2);
-            bool use_rh = (step >= 3);
+        for (int step = 0; step < 4; step++) {
+            const bool use_rh = (step >= 2);
+            const uint8_t pV = 0;
+            const uint8_t pG = (step == 0 || step == 2) ? 1 : 2;
             
             // 1. Discharge everything to ground
             set_probe_rl_gnd(0); set_probe_rl_gnd(1); set_probe_rl_gnd(2);
@@ -730,9 +924,8 @@ static void analyze_data() {
             
             if (step == 0) { vV_01_rl = valV; vG_01_rl = valG; }
             else if (step == 1) { vV_02_rl = valV; vG_02_rl = valG; }
-            else if (step == 2) { vV_12_rl = valV; vG_12_rl = valG; }
-            else if (step == 3) { vV_01_rh = valV; vG_01_rh = valG; }
-            else if (step == 4) { vV_02_rh = valV; vG_02_rh = valG; }
+            else if (step == 2) { vV_01_rh = valV; vG_01_rh = valG; }
+            else { vV_02_rh = valV; vG_02_rh = valG; }
         }
         
         // Ensure probes are left safely off
@@ -811,20 +1004,8 @@ static void analyze_data() {
             if (rl_gnd == 0) rl_gnd = 680;
             uint32_t R100 = (uint32_t)(((uint64_t)rl_gnd * 100ULL * (uint64_t)diff) / (uint64_t)vG);
             
-            // Check if this low DC resistance component is an Inductor before declaring Short Circuit!
-            uint32_t ind_uH = 0, ind_freq = 0;
-            if (measure_inductor(pV, pG, R100, &ind_uH, &ind_freq)) {
-                final_result.type = COMP_INDUCTOR;
-                final_result.pinA = pV;
-                final_result.pinB = pG;
-                final_result.pinC = 3 - (pV + pG);
-                final_result.value1 = ind_uH;
-                final_result.value2 = R100;
-                final_result.value3 = ind_freq;
-                final_result.flags = 0;
-                return;
-            }
-
+            // Inductor check is done by the host (FR/АЧХ sweep); the MCU
+            // reports plain Short Circuit here.
             final_result.type = COMP_SHORT;
             final_result.pinA = pV;
             final_result.pinB = pG;
@@ -852,6 +1033,9 @@ static void analyze_data() {
     }
     
     // ============ STEP 3: RESISTOR DETECTION (Bidirectional conduction) ============
+    // Capacitor target skips passive resistor heuristics completely: a large
+    // capacitor's charging slope can otherwise look like a symmetric resistor.
+    if (g_comp_target != COMP_TARGET_CAPACITOR) {
     struct RPair { uint8_t a, b; uint32_t r_fwd, r_rev; bool fwd_ok, rev_ok; };
     RPair rpairs[3] = {
         {0, 1, 0, 0, false, false},
@@ -921,6 +1105,9 @@ static void analyze_data() {
             if (r_valid[p]) {
                 uint8_t pA = rpairs[p].a;
                 uint8_t pB = rpairs[p].b;
+                // Old time-domain measure_inductor() disabled: inductance is
+                // now determined ONLY by the АЧХ (FR sweep) check below.
+                /*
                 uint32_t ind_uH = 0, ind_freq = 0;
                 if (measure_inductor(pA, pB, r_vals[p], &ind_uH, &ind_freq)) {
                     final_result.type = COMP_INDUCTOR;
@@ -933,6 +1120,10 @@ static void analyze_data() {
                     final_result.flags = 0;
                     return;
                 }
+                */
+                // Both MCU-side inductor measurements are disabled: the MCU
+                // reports a plain Resistor, the host runs the FR (АЧХ) sweep
+                // and decides resistor vs inductor.
                 final_result.type = COMP_RESISTOR;
                 final_result.pinA = pA;
                 final_result.pinB = pB;
@@ -982,13 +1173,23 @@ static void analyze_data() {
             return;
         }
     }
+    } // end if (g_comp_target != COMP_TARGET_CAPACITOR)
     } // end of the !overall_capacitive pass for scan-based passive checks
+
+    // Resistor/Inductor targets stop here: SHORT, OPEN and RESISTOR (the MCU
+    // reports a plain resistor/short, the host's FR sweep separates inductors)
+    // are the only results these modes can produce.
+    if (g_comp_target == COMP_TARGET_RESISTOR || g_comp_target == COMP_TARGET_INDUCTOR) {
+        final_result.type = COMP_NONE;
+        return;
+    }
 
     // ============ STEP 4: Detect DIODES and count junctions ============
     struct DiodeInfo {
         uint8_t anode;
         uint8_t cathode;
-        uint16_t vf_mv;  // Forward voltage in mV
+        uint16_t vf_mv;  // Forward voltage in mV (RL 680 legs)
+        uint16_t vf_rh_mv; // Forward voltage in mV when powered via the RH 470k legs (same scan permutation)
         bool valid;
     };
     DiodeInfo diodes[6];
@@ -1023,13 +1224,39 @@ static void analyze_data() {
             
             // Diode forward voltage must be at least 180 mV (Schottky) to 3500 mV (LED)
             if (vf_mv >= 180 && vf_mv < 3500 && reverse_blocked) {
+                // Same permutation measured with the RH 470k legs: the
+                // operating point at ~1-3 uA, reported to the host in value3.
+                uint16_t vf_rh_adc = (GET_V(i, pV, true) > GET_V(i, pG, true))
+                    ? (GET_V(i, pV, true) - GET_V(i, pG, true)) : 0;
+                uint16_t vf_rh_mv = (uint32_t)vf_rh_adc * (uint32_t)vdda_mv / 4096;
                 diodes[diode_count].anode = pV;
                 diodes[diode_count].cathode = pG;
                 diodes[diode_count].vf_mv = vf_mv;
+                diodes[diode_count].vf_rh_mv = vf_rh_mv;
                 diodes[diode_count].valid = true;
                 diode_count++;
             }
         }
+    }
+
+    // Capacitor target: skip BJT/MOSFET/capacitor heuristics. A real forward
+    // PN junction (detected above on a non-capacitive scan) is reported as a
+    // Diode instead of being measured as a tiny parasitic capacitance; if the
+    // scan showed capacitive decay (even a fake junction on a capacitor) the
+    // part goes straight to STATE_ANALYZE's capacitor measurement.
+    if (g_comp_target == COMP_TARGET_CAPACITOR) {
+        if (!overall_capacitive && diode_count >= 1) {
+            final_result.type = COMP_DIODE;
+            final_result.pinA = diodes[0].anode;
+            final_result.pinB = diodes[0].cathode;
+            final_result.value1 = diodes[0].vf_mv;
+            final_result.value2 = 0;
+            final_result.value3 = diodes[0].vf_rh_mv; // Vf via RH 470k legs (mV)
+            final_result.flags = 0;
+            return;
+        }
+        final_result.type = COMP_NONE;
+        return;
     }
     
     // ============ STEP 5: BJT Detection ============
@@ -1184,6 +1411,7 @@ static void analyze_data() {
         final_result.pinB = diodes[0].cathode;
         final_result.value1 = diodes[0].vf_mv;
         final_result.value2 = 0; // Will be measured in loop()
+        final_result.value3 = diodes[0].vf_rh_mv; // Vf via RH 470k legs (mV)
         final_result.flags = 0;
         return;
     }
@@ -1276,8 +1504,23 @@ static uint16_t measure_esr(uint8_t probeA, uint8_t probeB, uint32_t c_pf, uint3
     pinMode(probes[probeA].adc_pin, INPUT_ANALOG);
     pinMode(probes[probeB].adc_pin, INPUT_ANALOG);
     RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;
+#if MT_MCU_F103
+    // Direct-register ADC use on F1: ensure /6 ADC clock and software trigger
+    // (comp_adc_fast_read only sets SWSTART).
+    RCC->CFGR = (RCC->CFGR & ~RCC_CFGR_ADCPRE) | RCC_CFGR_ADCPRE_DIV6;
+    ADC1->CR2 = ADC_CR2_ADON | ADC_CR2_EXTSEL_0 | ADC_CR2_EXTSEL_1 |
+                ADC_CR2_EXTSEL_2 | ADC_CR2_EXTTRIG;
+#else
     ADC1->CR2 |= ADC_CR2_ADON;
+#endif
     delayMicroseconds(5); // ADC startup tSTAB
+#if MT_MCU_F103
+    // F1 calibration
+    ADC1->CR2 |= ADC_CR2_RSTCAL;
+    { uint32_t to = 100000; while ((ADC1->CR2 & ADC_CR2_RSTCAL) && --to) {} }
+    ADC1->CR2 |= ADC_CR2_CAL;
+    { uint32_t to = 100000; while ((ADC1->CR2 & ADC_CR2_CAL) && --to) {} }
+#endif
     uint8_t chA = comp_probe_adc_ch(probeA);
     uint8_t chB = comp_probe_adc_ch(probeB);
     // Sample time per frequency (same table as adc_sampler_capture_burst)
@@ -1289,7 +1532,7 @@ static uint16_t measure_esr(uint8_t probeA, uint8_t probeB, uint32_t c_pf, uint3
     uint32_t maskA = comp_probe_rl_mask(probeA);
     uint32_t maskB = comp_probe_rl_mask(probeB);
 
-    const uint32_t CYC_PER_US = MT_SYSCLK_HZ / 1000000UL;
+    const uint32_t CYC_PER_US = oc_busclk_hz() / 1000000UL; // runtime clock (84 stock / 96 OC)
     uint32_t half_ticks = half_us * CYC_PER_US;
     uint32_t quad_ticks = 4 * CYC_PER_US; // budget for A,B,B,A fast reads
     uint32_t pair_ticks = 2 * CYC_PER_US; // budget for A,B fast reads
@@ -1951,7 +2194,12 @@ void comp_tester_loop() {
                 // Extend the observation window so slow capacitor charging current
                 // decay becomes visible (e.g. 470 uF: tau ~640 ms, only ~3% drop at 5.5 ms,
                 // but ~27% after the extra 250 ms).
-                if (early_gnd > 1000 && late_gnd > (early_gnd - 150)) {
+                // Only extend the observation window on the canonical
+                // direction (pV < pG) of a probe pair. Every pair is scanned
+                // in the canonical direction before its reverse, so a
+                // capacitor is flagged there (overall_capacitive); resistors
+                // and shorts stay stable and no longer pay 250 ms twice.
+                if (pVCC < pGND && early_gnd > 1000 && late_gnd > (early_gnd - 150)) {
                     comp_delay_ms(250);
                     late_gnd = read_adc_avg(probes[pGND].adc_pin);
                 }
@@ -2017,7 +2265,10 @@ void comp_tester_loop() {
             }
             break;
             
-        case STATE_ANALYZE:
+        case STATE_ANALYZE: {
+            const uint8_t target = g_comp_target;
+            const bool targetAuto = (target == COMP_TARGET_AUTO);
+            const bool targetCap = (target == COMP_TARGET_CAPACITOR);
             // ---- LC mode (tester_mode == 2): PWM sweep resonance + curve packet ----
             // Try the tank first; if nothing rings, fall through to the
             // standard auto analysis on the same scan data (a plain coil
@@ -2027,7 +2278,10 @@ void comp_tester_loop() {
             // Targeted capacitor measurement. Prefer probe pairs that already showed
             // capacitive decay during the scan; fall back to all pairs if the
             // scan flagged nothing (e.g. ultra-small caps in charge-sharing mode).
-            if (final_result.type == COMP_NONE || final_result.type == COMP_OPEN) {
+            // Narrowed targets other than Capacitor skip this whole block: it is
+            // the slowest fallback and cannot produce their family anyway.
+            if ((final_result.type == COMP_NONE || final_result.type == COMP_OPEN) &&
+                (targetAuto || targetCap)) {
                 CompResult original_result = final_result;
                 CompResult best_cap;
                 memset(&best_cap, 0, sizeof(best_cap));
@@ -2063,7 +2317,8 @@ void comp_tester_loop() {
                 } else {
                     final_result = original_result;
                 }
-            } else if (final_result.type == COMP_DIODE) {
+            } else if (final_result.type == COMP_DIODE &&
+                       (targetAuto || target == COMP_TARGET_DIODE)) {
                 // Measure parasitic capacitance of the diode in reverse bias
                 // measure_capacitor(probeA, probeB) charges probeA (VCC) and grounds probeB (GND).
                 // So we must pass Cathode as probeA, and Anode as probeB.
@@ -2089,7 +2344,8 @@ void comp_tester_loop() {
                 }
                 
                 tester_mode = old_mode;
-            } else if (final_result.type == COMP_BJT) {
+            } else if (final_result.type == COMP_BJT &&
+                       (targetAuto || target == COMP_TARGET_BJT)) {
                 CompResult original_result = final_result;
                 uint8_t old_mode = tester_mode;
                 tester_mode = 1; // Only use fast charge for tiny parasitic capacitance
@@ -2113,7 +2369,8 @@ void comp_tester_loop() {
                 }
                 
                 tester_mode = old_mode;
-            } else if (final_result.type == COMP_MOSFET) {
+            } else if (final_result.type == COMP_MOSFET &&
+                       (targetAuto || target == COMP_TARGET_MOSFET)) {
                 CompResult original_result = final_result;
                 uint8_t old_mode = tester_mode;
                 tester_mode = 1; // Range 0 fast charge sharing mode for parasitic Cg
@@ -2133,11 +2390,35 @@ void comp_tester_loop() {
             result_ready = true;
             state = STATE_DONE;
             break;
+        }
             
         case STATE_DONE:
             break;
     }
 }
+
+#else // !MT_HAS_COMP
+
+#include "comp_tester.h"
+void comp_tester_init() {}
+void comp_tester_start(uint8_t mode, uint16_t oversample, uint8_t target) { (void)mode; (void)oversample; (void)target; }
+void comp_tester_stop() {}
+void comp_tester_loop() {}
+bool comp_tester_is_done() { return false; }
+CompResult comp_tester_get_result() { CompResult r = {}; return r; }
+void comp_tester_set_cal(uint16_t vdda_mv, const uint16_t rl[3], const uint32_t rh[3], uint16_t esr_zero_x100) {
+    (void)vdda_mv; (void)rl; (void)rh; (void)esr_zero_x100;
+}
+bool comp_tester_get_esr_table_packet(uint8_t* out, uint8_t outSize, uint8_t* outLen) { (void)out; (void)outSize; (void)outLen; return false; }
+uint8_t comp_probe_adc_pin(uint8_t probe) { static const uint8_t t[3] = {PA7, PA6, PA5}; return t[probe % 3]; }
+uint8_t comp_probe_rl_pin(uint8_t probe) { static const uint8_t t[3] = {PB10, PB12, PB14}; return t[probe % 3]; }
+uint8_t comp_probe_rh_pin(uint8_t probe) { static const uint8_t t[3] = {PB1, PB13, PB15}; return t[probe % 3]; }
+uint8_t comp_probe_sampler_idx(uint8_t probe) { static const uint8_t t[3] = {6, 5, 4}; return t[probe % 3]; }
+bool comp_tester_find_lc_pair(uint8_t* outDrive, uint8_t* outSense, uint32_t* outRdcX100, uint32_t outPairR100[3]) {
+    (void)outDrive; (void)outSense; (void)outRdcX100; (void)outPairR100; return false;
+}
+
+#endif // MT_HAS_COMP
 
 
 

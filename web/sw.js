@@ -1,5 +1,5 @@
 // MicroTester Progressive Web App - Service Worker
-const CACHE_NAME = 'microtester-v1.7';
+const CACHE_NAME = 'microtester-v1.8';
 
 const ASSETS_TO_CACHE = [
   './',
@@ -9,21 +9,29 @@ const ASSETS_TO_CACHE = [
   'css/common.css',
   'css/start.css',
   'css/main.css',
-  'js/app.js?v=7',
+  'js/app.js?v=10',
+  'js/i18n.js?v=1',
+  'i18n/es.js',
+  'i18n/zh-CN.js',
+  'i18n/ru.js',
+  'i18n/fr.js',
+  'i18n/hi.js',
+  'i18n/de.js',
   'js/multimeter.js?v=27',
-  'js/oscilloscope.js?v=21',
-  'js/spectrum.js?v=8',
+  'js/oscilloscope.js?v=28',
+  'js/spectrum.js?v=10',
   'js/dsp.js?v=1',
-  'js/comp_tester.js?v=22',
-  'js/pwm_generator.js?v=5',
-  'js/signal_generator.js?v=8',
+  'js/comp_tester.js?v=65',
+  'js/pwm_generator.js?v=7',
+  'js/signal_generator.js?v=10',
   'js/logger.js?v=2',
-  'js/freqresp.js?v=71',
-  'js/sdr.js?v=41',
+  'js/freqresp.js?v=105',
+  'js/sdr.js?v=45',
   'js/sdr_scan.js?v=7',
   'js/modulator.js?v=7',
+  'js/calc.js?v=6',
   'js/calibration.js?v=8',
-  'js/usb_protocol.js?v=9',
+  'js/usb_protocol.js?v=28',
   'js/dfu.js',
   'js/dfuse.js',
   'img/icon.svg',
@@ -106,3 +114,4 @@ self.addEventListener('fetch', (event) => {
     })
   );
 });
+

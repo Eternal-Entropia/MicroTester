@@ -15,7 +15,7 @@ typedef struct {
     uint16_t trigLevel;
     uint8_t trigMode;
     uint16_t reqSamples;
-    uint16_t oscBuckets;  // Oscilloscope buckets (min/max pairs) per frame, 0 = default 800.
+    uint16_t oscBuckets;  // Oscilloscope buckets (min/max pairs) per frame, 0 = default 800, max 2048.
     uint8_t sessionId;
     uint32_t voltRateHz;  // Voltmeter ADC rate in Hz (default 10000). Optional, host may omit.
     uint16_t voltChunk;   // Voltmeter max samples per USB packet (default 64). Optional.
@@ -42,7 +42,7 @@ void adc_sampler_consume(int count);
 // phaseShift delays the start of the sampling grid by that many timer ticks;
 // pass a different value per burst to decorrelate the sine-vs-grid phase so
 // repeated averaging actually cancels fractional-period artifacts.
-void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift);
+bool adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift);
 
 // Split burst capture for engines that must begin sampling within a few
 // microseconds of an event they trigger themselves (LC ring-down: the ADC
@@ -51,7 +51,17 @@ void adc_sampler_capture_burst(uint8_t pinIndex, uint16_t* outBuf, uint16_t coun
 // go() starts the grid (the caller's excitation happens in between);
 // wait() blocks until the DMA transfer completes and powers the ADC down.
 void adc_sampler_capture_arm(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t rateKHz, uint32_t phaseShift);
+// Same burst split arm/go/wait, but the sample period is given directly in
+// SYSCLK timer ticks (TIM2 ARR = sampleTicks-1) instead of a kHz rate. The
+// FR ETS path needs the exact integer tick period (phase-bin arithmetic
+// against the drive period in ticks), which a kHz-rounded rate cannot give.
+void adc_sampler_capture_arm_ticks(uint8_t pinIndex, uint16_t* outBuf, uint16_t count, uint32_t sampleTicks, uint32_t phaseShift);
 void adc_sampler_capture_go();
-void adc_sampler_capture_wait();
+bool adc_sampler_capture_wait(); // false = DMA did not complete in time (buffer unreliable)
+// DWT cycle stamps recorded by adc_sampler_capture_go(): when TIM2 was
+// started, and when a drive (sigma-delta DAC / TIM1) was re-synced inside go
+// (0 when the caller synced its own drive before go).
+uint32_t adc_sampler_go_cycle(void);
+uint32_t adc_sampler_drive_sync_cycle(void);
 
 #endif // ADC_SAMPLER_H

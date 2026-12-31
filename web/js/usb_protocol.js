@@ -3,14 +3,34 @@
 const MICROTESTER_VID = 0xCAFE; // Default TinyUSB VID
 
 // Protocol constants (mirror protocol.h)
-// MCU clocks -- mirror of firmware protocol.h MT_*_HZ (keep in sync).
-const MT_SYSCLK_HZ = 84000000;
-const MT_PCLK1_HZ = 42000000;
-const MT_PCLK2_HZ = 84000000;
-const MT_TIM2CLK_HZ = 84000000;
-const MT_ADC_CLK_HZ = 42000000;
-const MT_ADC_MAX_8B_HZ = 3818000;
-const MT_FR_DIRECT_LIMIT_HZ = 1000000;
+// MCU clocks -- mirror protocol.h MT_*_HZ defaults (stock 84 MHz).
+// Mutable: refreshed from PKT_OC_STATE so every tool computes timer/ADC
+// limits from the board's actual clock (stock 84 MHz or OC 96 MHz).
+let MT_SYSCLK_HZ = 84000000;
+let MT_PCLK1_HZ = 42000000;
+let MT_PCLK2_HZ = 84000000;
+let MT_TIM2CLK_HZ = 84000000;
+let MT_ADC_CLK_HZ = 42000000;
+let MT_ADC_MAX_12B_HZ = 2800000;
+let MT_ADC_MAX_8B_HZ = 3818000;
+let MT_FR_DIRECT_LIMIT_HZ = 1400000; // runtime FR ceiling: 1.4 MHz stock, 1.6 MHz @96 MHz, 2.0 MHz @120 MHz
+
+// Update the clock mirrors from the board's real clock. APB1=/2, APB2=/1 and
+// TIM2CLK=PCLK1*2=SYSCLK hold in both stock and OC configs.
+function mtSetSystemClockHz(hz) {
+    if (!(hz >= 8000000 && hz <= 200000000)) hz = 84000000;
+    MT_SYSCLK_HZ = hz;
+    MT_PCLK1_HZ = Math.round(hz / 2);
+    MT_PCLK2_HZ = hz;
+    MT_TIM2CLK_HZ = hz;
+    MT_ADC_CLK_HZ = Math.round(hz / 2);
+    MT_ADC_MAX_12B_HZ = Math.floor(MT_ADC_CLK_HZ / 15);
+    MT_ADC_MAX_8B_HZ = Math.floor(MT_ADC_CLK_HZ / 11);
+    MT_FR_DIRECT_LIMIT_HZ = (hz >= 115000000) ? 2000000 : ((hz >= 90000000) ? 1600000 : 1400000); // 1.4 MHz stock / 1.6 MHz @96 / 2.0 MHz @120
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('mt-clock-changed', { detail: { hz } }));
+    }
+}
 
 const CMD_VOLT_START    = 0x10;
 const CMD_VOLT_STOP     = 0x11;
@@ -29,6 +49,7 @@ const CMD_LOGIC_STOP  = 0x41;
 const CMD_COMP_TEST  = 0x50;
 const CMD_COMP_STOP  = 0x51;
 const CMD_COMP_SET_CAL = 0x52; // [vdda_mV(2)][RL0..2(6)][RH0..2(12)][esrZero_x100(2)]
+const CMD_COMP_LC_SCAN = 0x53; // LC pair scan by DC resistance; reply = PKT_COMP_LC_PAIR
 const CMD_FR_START   = 0x60;
 const CMD_FR_STEP    = 0x61;
 const CMD_FR_STOP    = 0x62;
@@ -42,6 +63,9 @@ const CMD_MOD_STOP   = 0x81;
 const CMD_MOD_CONFIG = 0x82; // 32-byte ModConfig (see web/js/modulator.js)
 const CMD_MOD_AUDIO_DATA = 0x83; // int8 PCM @ 32 kHz -> MOD_SRC_USB ring
 
+const CMD_OC_SET       = 0x90; // [enable(1)] set 96 MHz boot flag, then reset
+const CMD_OC_GET       = 0x91; // no payload: reply PKT_OC_STATE
+
 const PKT_VOLTMETER_DATA     = 0x10;
 const PKT_OSCILLOSCOPE_DATA  = 0x12;
 const PKT_SIGMA_DELTA_READY  = 0x35;
@@ -50,11 +74,13 @@ const PKT_VREF_DATA          = 0x20;
 const PKT_LOGIC_DATA         = 0x40;
 const PKT_COMP_RESULT        = 0x50;
 const PKT_COMP_ESR_TABLE     = 0x51;
+const PKT_COMP_LC_PAIR       = 0x52; // [found][drive][sense][rdc_x100(4)][r01_x100(4)][r02_x100(4)][r12_x100(4)]
 const PKT_FR_DATA            = 0x60;
 const PKT_SDR_WF             = 0x70; // [seq][meta][512 log-mag bins], meta bit0 = zone parity
 const PKT_SDR_AUDIO          = 0x71; // [seq][meta][int8 samples @ fs/32]
 const PKT_SDR_DDC            = 0x73; // [seq][meta][DDC snapshot]; meta: bit0 parity, bit1 = 16-bit,
                                      // bit2 = complex I/Q, bits3-4 = CIC R code (R = 32 >> code)
+const PKT_OC_STATE           = 0x90; // [mode(1): 0=stock 84, 1=OC 96][sysclkHz LE(4)]
 
 class MicroTesterUSB {
     constructor() {
@@ -262,6 +288,130 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnConnect = document.getElementById('btnConnect');
     const statusText = document.getElementById('connText');
     const statusDot = document.getElementById('connDot');
+    const cfgOc96 = document.getElementById('cfgOc96');
+    const cfgOcAuto = document.getElementById('cfgOcAuto');
+    const ocAutoField = document.getElementById('ocAutoField');
+    const cfgOcLevel = document.getElementById('cfgOcLevel');
+    const lblOcStatus = document.getElementById('lblOcStatus');
+    let ocQueryTimer = null;
+
+    if (cfgOc96) cfgOc96.disabled = true; // enabled once the board answers CMD_OC_GET
+    if (cfgOcAuto) cfgOcAuto.disabled = true;
+    if (ocAutoField) ocAutoField.style.display = 'none';
+    if (cfgOcLevel) cfgOcLevel.disabled = true;
+    if (lblOcStatus) lblOcStatus.textContent = 'Not connected';
+
+    microTester.addDataListener((data) => {
+        if (!data || data.length < 8) return;
+        if (data[0] !== PKT_OC_STATE || data[1] !== 5 || data[2] !== 0) return;
+        const mode = data[3];
+        const hz = (data[4] | (data[5] << 8) | (data[6] << 16) | (data[7] << 24)) >>> 0;
+        if (ocQueryTimer) { clearTimeout(ocQueryTimer); ocQueryTimer = null; }
+        mtSetSystemClockHz(hz);
+        // mode bits: bit0 = OC toggle this session, bit1 = auto-start
+        // at power-on, bit2 = 120 MHz level (armed or running);
+        // hz = running clock.
+        const autoOn = !!(mode & 2);
+        const lvl120 = !!(mode & 4);
+        const nextMh = lvl120 ? 120 : 96;
+        const runningOC = hz >= 90000000;
+        if (cfgOc96) {
+            cfgOc96.checked = !!(mode & 1);
+            cfgOc96.disabled = false;
+        }
+        if (ocAutoField) ocAutoField.style.display = runningOC ? '' : 'none';
+        if (cfgOcAuto) {
+            cfgOcAuto.checked = autoOn;
+            cfgOcAuto.disabled = !runningOC;
+        }
+        if (cfgOcLevel) {
+            cfgOcLevel.value = lvl120 ? '1' : '0';
+            cfgOcLevel.disabled = false;
+        }
+        if (lblOcStatus) {
+            const mh = Math.round(hz / 1000000);
+            lblOcStatus.textContent = runningOC
+                ? (autoOn ? `Running at ${mh} MHz (overclock) — auto-start: next power-on ${nextMh} MHz`
+                          : `Running at ${mh} MHz (overclock) — next power-on: 84 MHz stock`)
+                : (autoOn ? `Running at ${mh} MHz (stock) — auto-start: next power-on ${nextMh} MHz`
+                          : `Running at ${mh} MHz (stock)`);
+        }
+    });
+
+    if (cfgOc96) {
+        cfgOc96.addEventListener('change', async () => {
+            if (!microTester.device) {
+                cfgOc96.checked = !cfgOc96.checked;
+                if (lblOcStatus) lblOcStatus.textContent = 'Connect USB first';
+                return;
+            }
+            const want = cfgOc96.checked;
+            if (want) {
+                cfgOc96.disabled = true;
+                if (lblOcStatus) lblOcStatus.textContent = `Switching to ${(cfgOcLevel && cfgOcLevel.value === '1') ? 120 : 96} MHz — board resets...`;
+                await microTester.sendCommand(CMD_OC_SET, new Uint8Array([1, (cfgOcAuto && cfgOcAuto.checked) ? 1 : 0, (cfgOcLevel && cfgOcLevel.value === '1') ? 1 : 0]));
+            } else {
+                // Switching off clears the boot mode and resets the board
+                // back to stock 84 MHz; its reconnect/OC_STATE reply re-syncs
+                // the UI.
+                cfgOc96.disabled = true;
+                if (lblOcStatus) lblOcStatus.textContent = 'Switching to 84 MHz (stock) — board resets...';
+                await microTester.sendCommand(CMD_OC_SET, new Uint8Array([0]));
+                setTimeout(() => { if (cfgOc96) cfgOc96.disabled = false; }, 3000);
+            }
+        });
+    }
+
+    if (cfgOcAuto) {
+        cfgOcAuto.addEventListener('change', async () => {
+            if (!microTester.device) {
+                cfgOcAuto.checked = !cfgOcAuto.checked;
+                cfgOcAuto.disabled = false;
+                if (lblOcStatus) lblOcStatus.textContent = 'Connect USB first';
+                return;
+            }
+            // Preference only: firmware stores it, no reset/clock change.
+            // Its OC_STATE reply re-syncs both checkboxes.
+            const want = cfgOcAuto.checked;
+            if (lblOcStatus) lblOcStatus.textContent = want
+                ? 'Auto-start at power-on 96 MHz: ON'
+                : 'Auto-start at power-on 96 MHz: OFF';
+            await microTester.sendCommand(CMD_OC_SET, new Uint8Array([2, want ? 1 : 0, (cfgOcLevel && cfgOcLevel.value === '1') ? 1 : 0]));
+            setTimeout(() => { if (cfgOcAuto) cfgOcAuto.disabled = false; }, 1500);
+        });
+    }
+
+    if (cfgOcLevel) {
+        cfgOcLevel.addEventListener('change', async () => {
+            const lvl120 = cfgOcLevel.value === '1';
+            if (!microTester.device) {
+                if (lblOcStatus) lblOcStatus.textContent = 'Connect USB first';
+                return;
+            }
+            if (cfgOc96 && cfgOc96.checked) {
+                // Session is overclocked: switch level now (reset).
+                cfgOc96.disabled = true;
+                if (cfgOcAuto) cfgOcAuto.disabled = true;
+                if (lblOcStatus) lblOcStatus.textContent = `Switching to ${lvl120 ? 120 : 96} MHz — board resets...`;
+                await microTester.sendCommand(CMD_OC_SET, new Uint8Array([1, (cfgOcAuto && cfgOcAuto.checked) ? 1 : 0, lvl120 ? 1 : 0]));
+            } else if (cfgOcAuto && cfgOcAuto.checked) {
+                // Armed auto-start: update the armed level, no reset.
+                if (lblOcStatus) lblOcStatus.textContent = `Auto-start level: ${lvl120 ? 120 : 96} MHz`;
+                await microTester.sendCommand(CMD_OC_SET, new Uint8Array([2, 1, lvl120 ? 1 : 0]));
+            }
+            // Otherwise the selection is only remembered for the next toggle-ON.
+        });
+    }
+
+    microTester.addDisconnectListener(() => {
+        if (ocQueryTimer) { clearTimeout(ocQueryTimer); ocQueryTimer = null; }
+        mtSetSystemClockHz(84000000);
+        if (cfgOc96) cfgOc96.disabled = true;
+        if (cfgOcAuto) cfgOcAuto.disabled = true;
+        if (ocAutoField) ocAutoField.style.display = 'none';
+        if (cfgOcLevel) cfgOcLevel.disabled = true;
+        if (lblOcStatus) lblOcStatus.textContent = 'Disconnected — reconnect to read clock';
+    });
 
     if(btnConnect) {
         btnConnect.addEventListener('click', async () => {
@@ -274,11 +424,23 @@ document.addEventListener('DOMContentLoaded', () => {
 
         microTester.onConnect = () => {
             if(btnConnect) btnConnect.innerText = "Disconnect";
-            if(statusText) statusText.innerText = "Connected";
+            if(statusText) statusText.innerText = (microTester.device && microTester.device.productName) || "Connected";
             if(statusDot) {
                 statusDot.classList.add('connected');
                 statusDot.classList.remove('disconnected');
             }
+            if (cfgOc96) cfgOc96.disabled = true;
+            if (cfgOcAuto) cfgOcAuto.disabled = true;
+            if (ocAutoField) ocAutoField.style.display = 'none';
+            if (cfgOcLevel) cfgOcLevel.disabled = true;
+            if (lblOcStatus) lblOcStatus.textContent = 'Querying clock...';
+            microTester.sendCommand(CMD_OC_GET);
+            if (ocQueryTimer) clearTimeout(ocQueryTimer);
+            ocQueryTimer = setTimeout(() => {
+                if (lblOcStatus && lblOcStatus.textContent === 'Querying clock...') {
+                    lblOcStatus.textContent = 'Clock query unsupported — assumed 84 MHz';
+                }
+            }, 1500);
         };
 
         microTester.onDisconnect = () => {
@@ -297,4 +459,5 @@ document.addEventListener('DOMContentLoaded', () => {
             if (microTester.device) microTester.disconnect();
         });
     }
+
 });
